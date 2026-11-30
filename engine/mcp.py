@@ -63,6 +63,16 @@ def allowed_in(manifest: dict, name: str, env: str) -> bool:
     return envs is None or env in envs
 
 
+def visibility_denied(manifest: dict, name: str, env: str) -> bool:
+    """True when `env`'s `deny_visibility` forbids `[mcp.<name>].visibility`."""
+    envs_tbl = manifest.get("environments") if isinstance(manifest.get("environments"), dict) else {}
+    env_cfg = envs_tbl.get(env) if isinstance(envs_tbl.get(env), dict) else {}
+    denied = {str(v) for v in (env_cfg.get("deny_visibility") or []) if isinstance(v, str)}
+    spec = (manifest.get("mcp") or {}).get(name)
+    vis = spec.get("visibility") if isinstance(spec, dict) else None
+    return isinstance(vis, str) and vis in denied
+
+
 def not_allowed_in(manifest: dict, env: str) -> list:
     """Sorted names of the manifest's servers that must not be registered in `env`."""
     return sorted(n for n in (manifest.get("mcp") or {}) if not allowed_in(manifest, n, env))
@@ -177,6 +187,35 @@ def read_grok(path: Path):
         entries.append(_entry(name, raw.get("type"), raw.get("url"), raw.get("command"),
                               (raw.get("env") or {}).keys(), enabled))
     return entries, set(off)
+
+
+def read_grok_plugins(path: Path) -> set[str]:
+    """Enabled plugin names in Grok `[plugins].enabled` (lowercase)."""
+    try:
+        data = _load_toml(path)
+    except Unreadable:
+        return set()
+    plugins = data.get("plugins")
+    if isinstance(plugins, dict) and isinstance(plugins.get("enabled"), list):
+        return {str(p).lower() for p in plugins["enabled"] if isinstance(p, str) and p}
+    return set()
+
+
+def read_grok_compat_mcps(path: Path) -> dict[str, bool]:
+    """Actual runtime `[compat.<src>].mcps` flags in Grok config.toml (default True per xAI docs)."""
+    flags = {"claude-code": True, "cursor": True}
+    try:
+        data = _load_toml(path)
+    except Unreadable:
+        return flags
+    compat = data.get("compat")
+    if not isinstance(compat, dict):
+        return flags
+    for host, key in (("claude-code", "claude"), ("cursor", "cursor")):
+        sub = compat.get(key)
+        if isinstance(sub, dict) and isinstance(sub.get("mcps"), bool):
+            flags[host] = sub["mcps"]
+    return flags
 
 
 _YAML_KEY_RE = re.compile(r"""^(\s*)("[^"]*"|'[^']*'|[A-Za-z0-9_.@-]+)\s*:(?:\s+(.*))?$""")
@@ -327,7 +366,23 @@ def effective(manifest: dict, target: dict):
     entries = [dict(e, source=target["host"], via="own") for e in own]
     names = {e["name"] for e in entries}
     notes = []
-    for host in target.get("mcp_compat_from", []) or []:
+    grok_compat_flags = (
+        read_grok_compat_mcps(config_path(target))
+        if target.get("host") == "grok" and config_path(target) is not None
+        else None
+    )
+    compat_hosts = list(target.get("mcp_compat_from", []) or [])
+    if grok_compat_flags is not None:
+        for chost in ("claude-code", "cursor"):
+            if grok_compat_flags.get(chost) is not False and chost not in compat_hosts:
+                try:
+                    compat_source(manifest, target, chost)
+                    compat_hosts.append(chost)
+                except Unreadable:
+                    pass
+    for host in compat_hosts:
+        if grok_compat_flags is not None and grok_compat_flags.get(host) is False:
+            continue
         try:
             imported, _ = read_target(compat_source(manifest, target, host))
         except Unreadable as exc:
@@ -418,6 +473,7 @@ def compare(manifest: dict, target: dict) -> list:
     specs = manifest.get("mcp", {}) or {}
     host = target["host"]
     own_config = target["mcp_config"]
+    grok_plugins = read_grok_plugins(config_path(target)) if host == "grok" and config_path(target) else set()
     skip = {n.lower() for n in target.get("mcp_unmanaged", []) or []}
     groups, disabled = {}, {}
     for e in entries:
@@ -425,14 +481,56 @@ def compare(manifest: dict, target: dict) -> list:
         if key in skip:
             continue
         (groups if e["enabled"] else disabled).setdefault(key, []).append(e)
+    env = str(target.get("env") or "")
     for name in target.get("mcp", []) or []:
         spec = specs.get(name, {})
+        if not allowed_in(manifest, name, env):
+            group = groups.pop(name.lower(), [])
+            if group:
+                fix = "；".join(_remove_fix(e["source"], e["name"], _config_of(manifest, target, e["source"])) for e in group)
+                cells.append(_cell(name, DRIFT, f"当前环境 {env} 不允许注册，但宿主仍已启用：{'、'.join(_where(e) for e in group)}", fix))
+            else:
+                cells.append(_cell(name, SYNCED, f"当前环境 {env} 不允许注册，已按策略跳过"))
+            continue
+        if visibility_denied(manifest, name, env):
+            group = groups.pop(name.lower(), [])
+            vis = spec.get("visibility")
+            if group:
+                fix = "；".join(_remove_fix(e["source"], e["name"], _config_of(manifest, target, e["source"])) for e in group)
+                cells.append(_cell(name, DRIFT, f"可见性 {vis} 被环境 {env} 禁止，但宿主仍已启用：{'、'.join(_where(e) for e in group)}", fix))
+            else:
+                cells.append(_cell(name, SYNCED, f"可见性 {vis} 被环境 {env} 禁止，已按策略跳过"))
+            continue
+        md = target.get("mcp_delivery") if isinstance(target.get("mcp_delivery"), dict) else {}
+        delivery = md.get(name) if isinstance(md.get(name), str) else spec.get("delivery", "native")
+        if delivery == "shared-facade":
+            groups.pop(name.lower(), None)
+            link = spec.get("facade_link")
+            valid_link = isinstance(link, str) and bool(re.match(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z", link))
+            if spec.get("auth_class") != "delegated-oauth" or not valid_link:
+                cells.append(_cell(
+                    name,
+                    DRIFT,
+                    f"无效的 shared-facade 声明（auth_class={spec.get('auth_class')!r}，facade_link={link!r}）：仅 delegated-oauth 且带合法 facade_link 允许使用共享门面",
+                    f"修正 [mcp.{name}] 的 auth_class/facade_link，或改回 native 交付",
+                ))
+                continue
+            cells.append(_cell(name, SYNCED, f"按共享门面交付（{link}），不要求原生注册"))
+            continue
         group = groups.pop(name.lower(), [])
+        in_grok_plugin = host == "grok" and name.lower() in grok_plugins
         if not group:
+            if in_grok_plugin:
+                cells.append(_cell(name, SYNCED, f"已启用：{name}（由 Grok 已启用插件提供）"))
+                continue
             off = disabled.get(name.lower())
             detail = (f"配置里有 {', '.join(_where(e) for e in off)} 但未启用" if off
                       else "宿主配置和 compat 导入里都没有")
             cells.append(_cell(name, MISSING, detail, _add_fix(host, name, spec, own_config)))
+            continue
+        if in_grok_plugin and any(e["via"] == "own" for e in group):
+            cells.append(_cell(name, DRIFT, f"重复：同时在 [mcp_servers.{name}] 与 Grok 已启用插件中注册",
+                               _remove_fix(host, name, own_config)))
             continue
         if len(group) > 1:
             fixes = [_replace_fix(manifest, target, e, name, spec) for e in group if e["name"] != name]
@@ -467,7 +565,7 @@ def mcp_targets(manifest: dict) -> list:
 def plan(manifest: dict, target_ids=None) -> str:
     """All drift / missing fixes as one script to review; nothing is executed.
     Multi-line fixes (Codex TOML snippets) are written as comments."""
-    targets = ([find_target(manifest, tid) for tid in target_ids] if target_ids else mcp_targets(manifest))
+    targets = ([find_target(manifest, tid) for tid in target_ids] if target_ids is not None else mcp_targets(manifest))
     lines = ["#!/bin/sh", "# agent-env MCP 修复计划：只生成，未执行。逐条确认后再运行。", "set -e"]
     seen = set()
     count = 0

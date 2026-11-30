@@ -55,6 +55,7 @@ import habits_check  # noqa: E402
 import hub_export  # noqa: E402
 import issues  # noqa: E402
 import mcp  # noqa: E402
+import mcp_sync  # noqa: E402
 import plugins  # noqa: E402
 import plugins_view  # noqa: E402
 import promote  # noqa: E402
@@ -886,6 +887,15 @@ def main(argv=None, out=sys.stdout, err=sys.stderr) -> int:
     p.add_argument("--out", default="~/.agents", help="输出目录（默认 ~/.agents）")
     p.add_argument("--write", action="store_true", help="真正原子写入（默认演练）")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("mcp", help="MCP 投影与巡检：compare 只读比对，plan 打印计划，sync 幂等字段级合并写入 8 端主配置")
+    p.add_argument("action", choices=["compare", "plan", "sync"])
+    _common(p)
+    p.add_argument("--target", help="只处理这个落点（默认本环境全部带 mcp_config 的落点）")
+    p.add_argument("--write", action="store_true", help="sync：快照并原子写入宿主配置（默认演练）")
+    p.add_argument("--enable-disabled", action="store_true", help="sync：显式重新启用本地已停用的受管条目")
+    p.add_argument("--prune-retired", action="store_true", help="sync：显式移除已退管的旧受管条目")
+    p.add_argument("--disable-grok-compat", action="store_true", help="sync：在 Grok 原子写入 [compat.claude/cursor].mcps = false")
+    p.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     try:
         manifest = manifest_arg(args.manifest)
@@ -959,6 +969,84 @@ def main(argv=None, out=sys.stdout, err=sys.stderr) -> int:
                 labels = {"written": "已写入", "unchanged": "已是最新", "would_write": "将写入（演练，加 --write 生效）"}
                 for item in res["files"]:
                     out.write(f"{item['kind']}: {labels[item['status']]} {item['path']}（{item['count']} 项）\n")
+            return 0
+        if args.cmd == "mcp":
+            m = _load(manifest)
+            env = detect_env(m, args.env)
+            try:
+                targets = mcp_sync.resolve_mcp_targets(m, env, target_id=args.target)
+            except (mcp_sync.McpSyncError, KeyError) as exc:
+                raise AgentEnvError(str(exc))
+            if args.action == "compare":
+                all_reports = []
+                any_problem = False
+                for t in targets:
+                    cells = mcp.compare(m, t)
+                    if any(c["state"] in (mcp.DRIFT, mcp.MISSING) for c in cells):
+                        any_problem = True
+                    all_reports.append({"id": t["id"], "host": t.get("host"), "env": t.get("env"), "habits": cells})
+                if args.json:
+                    payload = all_reports[0] if (args.target and len(all_reports) == 1) else {
+                        "environment": env, "targets": all_reports
+                    }
+                    out.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+                else:
+                    for rep in all_reports:
+                        if not args.target:
+                            out.write(f"=== {rep['id']} ===\n")
+                        for c in rep["habits"]:
+                            line = f"{c['state']} {c['name']}：{c['detail']}"
+                            if c["fix"]:
+                                line += f"。修复：{c['fix']}"
+                            out.write(line + "\n")
+                        counts = {s: sum(c["state"] == s for c in rep["habits"]) for s in (mcp.SYNCED, mcp.DRIFT, mcp.MISSING, mcp.UNKNOWN)}
+                        out.write("合计：" + "，".join(f"{k} {v}" for k, v in counts.items()) + "\n")
+                return 1 if any_problem else 0
+            if args.action == "plan":
+                target_ids = [t["id"] for t in targets]
+                if args.json:
+                    plan_items = []
+                    for t in targets:
+                        for c in mcp.compare(m, t):
+                            if c["state"] in (mcp.DRIFT, mcp.MISSING) and c["fix"]:
+                                plan_items.append({"target": t["id"], "server": c["name"], "state": c["state"],
+                                                   "detail": c["detail"], "fix": c["fix"]})
+                    out.write(json.dumps({"environment": env, "targets": target_ids, "fixes": plan_items},
+                                         ensure_ascii=False, indent=2) + "\n")
+                    return 0
+                out.write(mcp.plan(m, target_ids))
+                return 0
+            try:
+                res = mcp_sync.sync_env(
+                    m,
+                    env,
+                    target_id=args.target,
+                    write=args.write,
+                    enable_disabled=args.enable_disabled,
+                    prune_retired=args.prune_retired,
+                    disable_grok_compat=args.disable_grok_compat,
+                    project_dir=Path.cwd(),
+                )
+            except (mcp_sync.McpSyncError, KeyError, OSError) as exc:
+                msg = str(exc)
+                if "修复：" not in msg:
+                    msg = f"MCP 同步失败：{msg}。修复：检查清单与目标宿主配置权限后重试"
+                raise AgentEnvError(msg)
+            if args.json:
+                out.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+            else:
+                labels = {
+                    "written": "已写入",
+                    "unchanged": "已是最新",
+                    "would_write": "将写入（演练，加 --write 生效）",
+                    "skipped": "已跳过",
+                }
+                for r in res["results"]:
+                    out.write(f"[{r['target']}] {labels.get(r['status'], r['status'])} {r.get('path', '')}\n")
+                    for a in r["actions"]:
+                        out.write(f"  - {a['action']} {a['server']}：{a['detail']}\n")
+                    for c in r["conflicts"]:
+                        out.write(f"  ! 冲突({c['kind']}) {c['server']}：{c['detail']}\n")
             return 0
     except AgentEnvError as exc:
         print(f"FAIL {exc}", file=err)

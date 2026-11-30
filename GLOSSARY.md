@@ -65,3 +65,20 @@ contain, a generated or composed file, a service, a login.
 
 **Personal layer** (个人层): everything specific to one user: the manifest, profiles, private skills, the list of
 repositories. It lives in the user's own private repository, never in this one.
+
+## MCP
+
+**MCP Catalog** (MCP 目录): the approved set of MCP server declarations for an **Environment**, carrying transport, **Visibility**, and **Auth Class**, with zero secret values.
+_Avoid_: MCP registry, server pool
+
+**Auth Class** (认证类别): the authentication and authorization boundary of an MCP server—unauthenticated, static secret, host-native OAuth, or approved delegated OAuth—independent of local process exclusivity.
+_Avoid_: auth mode, sharing tier
+
+**MCP Projection** (MCP 投影): idempotent field-level merging of managed declarations from the **MCP Catalog** into each **Host**'s native configuration without touching unmanaged entries or **Runtime State**.
+_Avoid_: MCP sync, config push
+
+**Credential Boundary** (凭据边界): the hard separation between declarative configuration and runtime secrets or OAuth tokens; neither **MCP Projection** nor multi-account alignment crosses it to copy tokens.
+_Avoid_: secret isolation, token wall
+
+**Shared Auth Facade** (共享授权门面): a single local authorization and invocation entry point reserved for approved delegated OAuth servers so multiple **Host**s and accounts reuse one session without introducing an all-in-one gateway.
+_Avoid_: MCP gateway, token proxy

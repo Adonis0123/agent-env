@@ -44,7 +44,10 @@ MCP_FORMAT_BY_READER = {
     mcp_mod.read_grok: "toml",
     mcp_mod.read_hermes: "yaml",
 }
-_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ENV_NAME_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+_FACADE_LINK_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+MCP_AUTH_CLASSES = ("unauthenticated", "static-secret", "host-native-oauth", "delegated-oauth")
+MCP_DELIVERIES = ("native", "shared-facade")
 _SECRET_FLAG_RE = re.compile(
     r"^--?(?:[a-z0-9-]*-)?(token|api[-_]?key|secret|password|passwd|auth|bearer|client[-_]?secret|access[-_]?key|private[-_]?key)(?:=(.*))?$",
     re.IGNORECASE,
@@ -257,6 +260,46 @@ def _validate_mcp_spec(name: str, spec: dict) -> None:
                 f"修复：改成合法变量名（如 API_TOKEN），不要内联密钥值"
             )
 
+    if "auth_class" in spec:
+        ac = spec["auth_class"]
+        if ac not in MCP_AUTH_CLASSES:
+            raise HubExportError(
+                f"[mcp.{name}] 的 auth_class 无效（必须是 {list(MCP_AUTH_CLASSES)} 之一）。"
+                f"修复：检查清单 [mcp.{name}].auth_class"
+            )
+        if ac == "unauthenticated" and "auth_env" in spec:
+            raise HubExportError(
+                f"[mcp.{name}] 的 auth_class 为 unauthenticated 但声明了 auth_env。"
+                f"修复：把 auth_class 改为 static-secret 或移除 auth_env"
+            )
+
+    if "delivery" in spec:
+        dlv = spec["delivery"]
+        if dlv not in MCP_DELIVERIES:
+            raise HubExportError(
+                f"[mcp.{name}] 的 delivery 无效（必须是 {list(MCP_DELIVERIES)} 之一）。"
+                f"修复：检查清单 [mcp.{name}].delivery"
+            )
+        if dlv == "shared-facade":
+            if spec.get("auth_class") != "delegated-oauth":
+                raise HubExportError(
+                    f"[mcp.{name}] 使用 shared-facade 交付，但 auth_class 不是 delegated-oauth。"
+                    f"修复：仅 delegated-oauth 允许使用 shared-facade"
+                )
+            fl = spec.get("facade_link")
+            if not isinstance(fl, str) or not _FACADE_LINK_RE.match(fl):
+                raise HubExportError(
+                    f"[mcp.{name}] 使用 shared-facade 交付，但缺少有效的 facade_link。"
+                    f"修复：在 [mcp.{name}] 补上 facade_link"
+                )
+
+    if "facade_link" in spec:
+        link = spec["facade_link"]
+        if not isinstance(link, str) or not _FACADE_LINK_RE.match(link):
+            raise HubExportError(
+                f"[mcp.{name}] 的 facade_link 无效。修复：写仅含字母、数字、点、下划线、连字符的固定 CLI 名"
+            )
+
     if "url" in spec:
         url = spec["url"]
         if not isinstance(url, str) or not url.strip():
@@ -395,11 +438,22 @@ def build_hosts_registry(manifest: dict, env: str, out_root: Path | None = None)
 
 
 def build_mcp_catalog(manifest: dict, env: str) -> dict:
-    """Build schemaVersion 1 mcp/servers.json catalog for `env` (no secret values)."""
+    """Build schemaVersion 1 mcp/servers.json catalog for `env` (no secret values).
+
+    Additive v1 fields (`authClass`, `delivery`, `facadeLink`, `targetDelivery`) are emitted
+    only when declared in the manifest so existing v1 readers keep working unchanged.
+    """
     mcp_table = manifest.get("mcp") if isinstance(manifest.get("mcp"), dict) else {}
+    envs_table = manifest.get("environments") if isinstance(manifest.get("environments"), dict) else {}
+    env_cfg = envs_table.get(env) if isinstance(envs_table.get(env), dict) else {}
+    denied_vis = {
+        str(v) for v in (env_cfg.get("deny_visibility") or [])
+        if isinstance(v, str) and v
+    }
     targets = _env_targets(manifest, env)
 
     targets_by_server: dict[str, list[str]] = {}
+    delivery_by_server: dict[str, dict[str, str]] = {}
     for target in targets:
         raw_host = target.get("host")
         if not isinstance(raw_host, str) or not raw_host.strip():
@@ -408,6 +462,30 @@ def build_mcp_catalog(manifest: dict, env: str) -> dict:
         for name in target.get("mcp", []) or []:
             if isinstance(name, str) and name:
                 targets_by_server.setdefault(name, []).append(host_id)
+        md = target.get("mcp_delivery")
+        if isinstance(md, dict):
+            for name, dlv in md.items():
+                if not isinstance(name, str) or not name:
+                    continue
+                if dlv not in MCP_DELIVERIES:
+                    raise HubExportError(
+                        f"落点「{target.get('id')}」的 mcp_delivery.{name} 无效（必须是 {list(MCP_DELIVERIES)} 之一）。"
+                        f"修复：检查清单落点的 mcp_delivery"
+                    )
+                if dlv == "shared-facade":
+                    s_spec = mcp_table.get(name) if isinstance(mcp_table.get(name), dict) else {}
+                    if s_spec.get("auth_class") != "delegated-oauth":
+                        raise HubExportError(
+                            f"落点「{target.get('id')}」将「{name}」设为 shared-facade，但 auth_class 不是 delegated-oauth。"
+                            f"修复：仅 delegated-oauth 允许使用 shared-facade"
+                        )
+                    fl = s_spec.get("facade_link")
+                    if not isinstance(fl, str) or not _FACADE_LINK_RE.match(fl):
+                        raise HubExportError(
+                            f"落点「{target.get('id')}」将「{name}」设为 shared-facade，但缺少有效的 facade_link。"
+                            f"修复：在 [mcp.{name}] 补上 facade_link"
+                        )
+                delivery_by_server.setdefault(name, {})[host_id] = dlv
 
     servers: dict[str, dict] = {}
     for name in sorted(mcp_table):
@@ -416,6 +494,9 @@ def build_mcp_catalog(manifest: dict, env: str) -> dict:
             raise HubExportError(f"[mcp.{name}] 必须是表。修复：检查清单 [mcp.{name}]")
         _validate_mcp_spec(name, spec)
         if not mcp_mod.allowed_in(manifest, name, env):
+            continue
+        vis = spec.get("visibility") if isinstance(spec.get("visibility"), str) else None
+        if vis and vis in denied_vis:
             continue
         item: dict = {
             "transport": spec["transport"],
@@ -430,8 +511,17 @@ def build_mcp_catalog(manifest: dict, env: str) -> dict:
         item["env"] = sorted(str(k) for k in env_names if isinstance(k, str) and k)
         if isinstance(spec.get("auth_env"), str) and spec["auth_env"]:
             item["authEnv"] = spec["auth_env"]
-        if isinstance(spec.get("visibility"), str) and spec["visibility"]:
-            item["visibility"] = spec["visibility"]
+        if vis:
+            item["visibility"] = vis
+        if isinstance(spec.get("auth_class"), str) and spec["auth_class"]:
+            item["authClass"] = spec["auth_class"]
+        if isinstance(spec.get("delivery"), str) and spec["delivery"]:
+            item["delivery"] = spec["delivery"]
+        if isinstance(spec.get("facade_link"), str) and spec["facade_link"]:
+            item["facadeLink"] = spec["facade_link"]
+        td = delivery_by_server.get(name)
+        if td:
+            item["targetDelivery"] = dict(sorted(td.items()))
         item["targets"] = sorted(set(targets_by_server.get(name, [])))
         servers[name] = item
 

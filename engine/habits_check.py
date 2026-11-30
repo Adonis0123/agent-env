@@ -706,9 +706,12 @@ def check_environments(rep, m):
             rep.add(PASS, c, f"{label}：{REMOTE_EXEC}，exec = {spec['exec'][0]} …")
 
 
-_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ENV_NAME_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+_FACADE_LINK_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 MCP_TRANSPORTS = ("stdio", "http")
 MCP_HOSTS = ("claude-code", "codex", "grok", "pi", "cursor", "agy", "hermes", "workbuddy")
+MCP_AUTH_CLASSES = ("unauthenticated", "static-secret", "host-native-oauth", "delegated-oauth")
+MCP_DELIVERIES = ("native", "shared-facade")
 
 
 def _mcp_entry_errors(name, spec, visibility, env_names=None):
@@ -718,7 +721,8 @@ def _mcp_entry_errors(name, spec, visibility, env_names=None):
     if not isinstance(spec, dict):
         return [(f"{label} 不是表", f"写成 {label} 表，带 transport、command 或 url、env、visibility")]
     errs = []
-    known = {"transport", "command", "args", "url", "env", "auth_env", "visibility", "envs"}
+    known = {"transport", "command", "args", "url", "env", "auth_env", "visibility", "envs",
+             "auth_class", "delivery", "facade_link"}
     extra = sorted(set(spec) - known)
     if extra:
         errs.append((f"{label} 有未知字段 {extra}", f"只用 {sorted(known)}；密钥值不要写进清单"))
@@ -752,6 +756,29 @@ def _mcp_entry_errors(name, spec, visibility, env_names=None):
             errs.append((f"{label} 的 auth_env 不是变量名", "写成 auth_env = \"VAR_NAME\"（存 Bearer token 的变量名）"))
         elif transport != "http":
             errs.append((f"{label} 写了 auth_env 但不是 http", "auth_env 只用于 http；stdio 的变量写进 env"))
+    if "auth_class" in spec:
+        ac = spec["auth_class"]
+        if ac not in MCP_AUTH_CLASSES:
+            errs.append((f"{label} 的 auth_class={ac!r} 无效", f"改成 {list(MCP_AUTH_CLASSES)} 之一"))
+        elif ac == "unauthenticated" and "auth_env" in spec:
+            errs.append((f"{label} 的 auth_class 为 unauthenticated 但写了 auth_env",
+                         "把 auth_class 改成 static-secret，或删掉 auth_env"))
+    if "delivery" in spec:
+        dlv = spec["delivery"]
+        if dlv not in MCP_DELIVERIES:
+            errs.append((f"{label} 的 delivery={dlv!r} 无效", f"改成 {list(MCP_DELIVERIES)} 之一"))
+        elif dlv == "shared-facade":
+            if spec.get("auth_class") != "delegated-oauth":
+                errs.append((f"{label} 使用 shared-facade 交付，但 auth_class={spec.get('auth_class')!r} 不是 delegated-oauth",
+                             "仅 delegated-oauth 允许使用 shared-facade；改回 native 或确认 auth_class"))
+            link_val = spec.get("facade_link")
+            if not isinstance(link_val, str) or not _FACADE_LINK_RE.match(link_val):
+                errs.append((f"{label} 使用 shared-facade 交付，但缺少有效的 facade_link",
+                             "补上 facade_link = \"<固定 CLI 名>\""))
+    if "facade_link" in spec:
+        link = spec["facade_link"]
+        if not isinstance(link, str) or not _FACADE_LINK_RE.match(link):
+            errs.append((f"{label} 的 facade_link={link!r} 无效", "写成仅含字母、数字、点、下划线、连字符的固定 CLI 名"))
     vis = spec.get("visibility")
     if vis not in visibility:
         errs.append((f"{label} 的 visibility={vis!r} 无效", f"改成 {visibility} 之一"))
@@ -773,7 +800,7 @@ def _mcp_entry_errors(name, spec, visibility, env_names=None):
 def _mcp_target_errors(t, servers, targets):
     """(message, fix) pairs for a target's mcp / mcp_config / compat fields."""
     tid = t.get("id")
-    fields = ("mcp", "mcp_config", "mcp_compat_from", "mcp_unmanaged")
+    fields = ("mcp", "mcp_config", "mcp_compat_from", "mcp_unmanaged", "mcp_delivery", "mcp_grok_disable_compat")
     if not any(f in t for f in fields):
         return []
     errs = []
@@ -814,6 +841,33 @@ def _mcp_target_errors(t, servers, targets):
                      and isinstance(o.get("mcp_config"), str) for o in targets):
             errs.append((f"落点「{tid}」的 mcp_compat_from 里 {host} 在 {t.get('env')} 环境没有带 mcp_config 的落点",
                          f"给 {t.get('env')} 的 {host} 落点写 mcp_config，或删掉这一项"))
+    if "mcp_delivery" in t:
+        md = t["mcp_delivery"]
+        if not isinstance(md, dict):
+            errs.append((f"落点「{tid}」的 mcp_delivery 不是表", "写成 mcp_delivery = { server = \"native\" }"))
+        else:
+            for sname, dlv in md.items():
+                if sname not in servers:
+                    errs.append((f"落点「{tid}」的 mcp_delivery 引用了未定义的 server「{sname}」",
+                                 f"在清单加 [mcp.{sname}]，或删掉这条覆盖"))
+                if dlv not in MCP_DELIVERIES:
+                    errs.append((f"落点「{tid}」的 mcp_delivery.{sname}={dlv!r} 无效",
+                                 f"改成 {list(MCP_DELIVERIES)} 之一"))
+                elif dlv == "shared-facade" and isinstance(servers.get(sname), dict):
+                    s_spec = servers[sname]
+                    if s_spec.get("auth_class") != "delegated-oauth":
+                        errs.append((f"落点「{tid}」将「{sname}」设为 shared-facade，但 [mcp.{sname}].auth_class 不是 delegated-oauth",
+                                     "仅 delegated-oauth 允许使用 shared-facade"))
+                    fl = s_spec.get("facade_link")
+                    if not isinstance(fl, str) or not _FACADE_LINK_RE.match(fl):
+                        errs.append((f"落点「{tid}」将「{sname}」设为 shared-facade，但 [mcp.{sname}] 缺少有效的 facade_link",
+                                     f"在 [mcp.{sname}] 补上 facade_link"))
+    if "mcp_grok_disable_compat" in t:
+        flag = t["mcp_grok_disable_compat"]
+        if not isinstance(flag, bool):
+            errs.append((f"落点「{tid}」的 mcp_grok_disable_compat 不是布尔值", "改成 true 或 false"))
+        elif t.get("host") != "grok":
+            errs.append((f"落点「{tid}」不是 grok 宿主，不能写 mcp_grok_disable_compat", "删掉该字段"))
     return errs
 
 
