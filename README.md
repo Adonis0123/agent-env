@@ -83,6 +83,7 @@ M=examples/demo/manifest/habits.toml
 bin/agent-env check --manifest "$M"                                  # validate the manifest
 bin/agent-env plugin build --all --manifest "$M"                     # build the five demo plugins
 bin/agent-env render --target mac/claude-code --manifest "$M"        # print the composed AGENTS.md (no write)
+bin/agent-env hub export --env mac --manifest "$M"                   # preview hosts.json + mcp/servers.json (dry run)
 bin/agent-env plugin pointer --target grok-bot/bot --manifest "$M"   # the pointer rule for a cloud bot
 ```
 

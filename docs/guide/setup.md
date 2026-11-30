@@ -72,7 +72,13 @@ when `python3 --version` is older, install a newer one and set `AGENT_ENV_PYTHON
      lines and rerun `bin/agent-env doctor` until it exits 0.
    - `bin/agent-env status --commit` records the result on the local branch `status/<environment>` of
      `~/my-agent-env` (nothing is pushed).
-5. **Publish plugins** when there is a second machine or a bot to serve: `bin/agent-env plugin publish --all` is
+5. **Export local hub contracts (optional)** when sibling tools or a local dashboard inspect your hosts:
+   ```sh
+   bin/agent-env hub export          # dry run: checks MCP entries (env var names only, no secrets) and previews files
+   bin/agent-env hub export --write  # writes ~/.agents/hosts.json and ~/.agents/mcp/servers.json (snapshots before overwrite)
+   ```
+   `hosts.json` (`schemaVersion: 1`) records each host's rules/skills/MCP/hooks paths, caps, and shared `hub` paths so companion tools stay in sync without hardcoding host paths.
+6. **Publish plugins** when there is a second machine or a bot to serve: `bin/agent-env plugin publish --all` is
    a dry run that lists the repositories, their visibility and what would be pushed; add `--yes` to push. A
    personal or company plugin is never pushed to a public repository. The user signs in and creates the
    repositories.

@@ -17,6 +17,7 @@ ends with 修复： and how to fix it.
 | `plugin build \| publish \| pointer \| repos` | build plugin directories; build → scan → commit → push with a resumable ledger; print or record a pointer rule; refresh which repositories are public |
 | `skills install` | copy company skills into a target, with a backup |
 | `promote scan \| propose` | list what hosts learned (memory, permission allows, new skills) and draft a proposal |
+| `hub export [--env <name>] [--out ~/.agents] [--write] [--json]` | export vendor-neutral local hub contracts (`hosts.json` read-only host registry + `mcp/servers.json` env-var-only MCP catalog); dry-run by default, snapshots existing files before writing |
 
 ## Layout
 

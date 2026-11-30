@@ -52,6 +52,7 @@ import company_skills  # noqa: E402
 import evals  # noqa: E402
 import expect  # noqa: E402
 import habits_check  # noqa: E402
+import hub_export  # noqa: E402
 import issues  # noqa: E402
 import mcp  # noqa: E402
 import plugins  # noqa: E402
@@ -879,6 +880,12 @@ def main(argv=None, out=sys.stdout, err=sys.stderr) -> int:
     p = sub.add_parser("promote", help="晋升：scan 只读列候选，propose 写提议草稿")
     p.add_argument("action", choices=["scan", "propose"])
     p.add_argument("--manifest")
+    p = sub.add_parser("hub", help="导出本机中立运行中枢契约（hosts.json 与 mcp/servers.json）")
+    p.add_argument("action", choices=["export"])
+    _common(p)
+    p.add_argument("--out", default="~/.agents", help="输出目录（默认 ~/.agents）")
+    p.add_argument("--write", action="store_true", help="真正原子写入（默认演练）")
+    p.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     try:
         manifest = manifest_arg(args.manifest)
@@ -935,6 +942,23 @@ def main(argv=None, out=sys.stdout, err=sys.stderr) -> int:
                     print(f"已写入晋升提议草稿 {_tilde(path)}；由 AI 填写「提议」部分，用户确认后再合入", file=out)
             except ValueError as exc:
                 raise AgentEnvError(str(exc))
+            return 0
+        if args.cmd == "hub":
+            m = _load(manifest)
+            env = detect_env(m, args.env)
+            try:
+                res = hub_export.export_hub(m, env, Path(args.out), write=args.write)
+            except (hub_export.HubExportError, OSError) as exc:
+                msg = str(exc)
+                if "修复：" not in msg:
+                    msg = f"中枢导出失败：{msg}。修复：检查输出目录和清单配置后重试"
+                raise AgentEnvError(msg)
+            if args.json:
+                out.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+            else:
+                labels = {"written": "已写入", "unchanged": "已是最新", "would_write": "将写入（演练，加 --write 生效）"}
+                for item in res["files"]:
+                    out.write(f"{item['kind']}: {labels[item['status']]} {item['path']}（{item['count']} 项）\n")
             return 0
     except AgentEnvError as exc:
         print(f"FAIL {exc}", file=err)

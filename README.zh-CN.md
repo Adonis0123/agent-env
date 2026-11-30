@@ -85,6 +85,7 @@ M=examples/demo/manifest/habits.toml
 bin/agent-env check --manifest "$M"                                  # 校验清单
 bin/agent-env plugin build --all --manifest "$M"                     # 构建五个演示插件
 bin/agent-env render --target mac/claude-code --manifest "$M"        # 打印合成后的 AGENTS.md（不写入）
+bin/agent-env hub export --env mac --manifest "$M"                   # 预览 hosts.json 与 mcp/servers.json（演练）
 bin/agent-env plugin pointer --target grok-bot/bot --manifest "$M"   # 给云端 bot 的指路规则
 ```
 
