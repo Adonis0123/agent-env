@@ -403,6 +403,12 @@ test("the panel reuses the portal's shared components instead of restyling them"
   assert.doesNotMatch(CSS, /^\s*\.(btn|counts|tabs?)\b/m, "use .lt-btn / .lt-chip / .lt-tabs, not a look-alike");
 });
 
+test("relation drift lines fall back to the shared warning color", async () => {
+  const { CSS } = await import("./page.ts");
+  const fallbacks = [...CSS.matchAll(/var\(--kit-warn-bar,\s*([^)]+)\)/g)].map((m) => m[1].trim().toLowerCase());
+  assert.deepEqual(fallbacks, ["#d48806", "#d48806"]);
+});
+
 test("v7 relation tab: sources and machine boxes, four cells per agent, paths and raw names only in the detail pane or hover text", async () => {
   const { fragment } = await serve({ statusFile: FIX("v7-relations"), lang: "zh", now: () => NOW5, ask: { bridge: "postMessage" } });
   const html = await fragment();

@@ -286,7 +286,7 @@ export const CSS = `
   .rel-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0; font-size: 12px; color: var(--kit-muted, #666); }
   .lg { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
   .lg-line { width: 16px; height: 0; border-top: 1px solid var(--kit-border-strong, #ccc); }
-  .lg-line.s-drift { border-top: 2px dashed var(--kit-warn-bar, #f0bf00); }
+  .lg-line.s-drift { border-top: 2px dashed var(--kit-warn-bar, #d48806); }
   .lg-line.s-missing { border-top: 2px solid var(--kit-fail-bar, #eb5757); }
   .lg-box { width: 16px; height: 12px; border: 1px dashed var(--kit-border-strong, #bbb); border-radius: 4px; background: var(--kit-surface-muted, #f4f4f4); }
   .rel-body { display: grid; grid-template-columns: 672px minmax(400px, 1fr); gap: 32px; align-items: start; }
@@ -298,7 +298,7 @@ export const CSS = `
   .rel-lines { position: absolute; top: 0; left: 0; overflow: visible; pointer-events: none; }
   .rl { fill: none; stroke: var(--kit-border-strong, #ccc); stroke-width: 1; opacity: 0.8; transition: opacity 150ms ease-out; }
   .rl.is-problem { stroke-width: 2; opacity: 1; }
-  .rl.s-drift.is-problem { stroke: var(--kit-warn-bar, #f0bf00); stroke-dasharray: 6 4; }
+  .rl.s-drift.is-problem { stroke: var(--kit-warn-bar, #d48806); stroke-dasharray: 6 4; }
   .rl.s-missing.is-problem { stroke: var(--kit-fail-bar, #eb5757); }
   .rbox { position: absolute; border: 1px solid var(--kit-border, #ddd); border-radius: 12px; background: var(--kit-surface, #fff); }
   .rbox.is-unreported { border-style: dashed; border-color: var(--kit-border-strong, #bbb); background: var(--kit-surface-muted, #f4f4f4); }
