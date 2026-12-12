@@ -268,6 +268,16 @@ class DeliverTests(PullBase):
         self.assertIn("result=failed", preview)
         self.assertIn("从没拉成功过", preview)
 
+    def test_reindented_external_dirs_counts_as_already_set(self):
+        # Hermes rewrites config.yaml with list items indented under their key
+        root = f"{self.rhome}/.local/share/agent-env/plugins/co/skills"
+        text = f"skills:\n  external_dirs:\n    - {root}\ntimezone: Asia/Shanghai\n"
+        self.cfg.write_text(text, encoding="utf-8")
+        code, out, _ = self.deliver()
+        self.assertEqual(code, 0, out)
+        self.assertIn("external_dirs already", out)
+        self.assertEqual(self.cfg.read_text(), text)
+
     def test_unexpected_external_dirs_is_not_merged(self):
         self.cfg.write_text("skills:\n  external_dirs:\n  - /somewhere/else\n", encoding="utf-8")
         with self.assertRaises(agent_env.AgentEnvError) as ctx:

@@ -228,7 +228,8 @@ def skills_config_script(cfg: str, roots: list, backup: str) -> str:
     `skills:` / `  external_dirs: []` pair (backing the file up first); any other value is left alone and
     reported (exit 7), because merging someone's own list by text is a guess."""
     q = shlex.quote
-    present = " && ".join(f"grep -qxF {q('  - ' + r)} \"$cfg\"" for r in roots)
+    # Hermes may rewrite config.yaml with list items indented under their key, so ignore leading indent
+    present = " && ".join(f"sed 's/^[[:space:]]*//' \"$cfg\" | grep -qxF -e {q('- ' + r)}" for r in roots)
     items = "".join(f"print \"  - {r}\"; " for r in roots)
     awk = ('BEGIN{p=""} { if ($0=="  external_dirs: []" && p=="skills:") { print "  external_dirs:"; '
            + items + "} else print; p=$0 }")
