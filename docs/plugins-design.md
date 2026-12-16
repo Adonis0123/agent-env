@@ -88,6 +88,9 @@ do: `plugin build` and `plugin publish` still run wherever they are started.
   (`[sources] licenses`, default `<state dir>/licenses`, one `<owner>-<repo>.LICENSE` per repository); a missing
   one fails `check` and the build. `plugin vendor-diff --plugin <p> --skill <s>` (network) compares the local copy
   with upstream HEAD, prints the diff and with `--write-license` saves the upstream license.
+- `README.md`, `README.zh-CN.md`, `LICENSE` (optional): copied from the directory named by `repo_files`. Publishing
+  mirrors the build exactly, so a README added by hand in the plugin repository is deleted by the next publish.
+  Any other file in that directory fails `check`. The files pass the same privacy and outside-path checks.
 - `agent-env-plugin.json`: name, version, visibility, the environment variable names it needs (never values).
 - Packaging: the Claude Code plugin layout (`.claude-plugin/plugin.json` and a one-plugin `marketplace.json`,
   which Claude Code, Codex, Grok Build and Copilot install directly), plus `.cursor-plugin/plugin.json` and the

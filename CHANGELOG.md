@@ -12,6 +12,8 @@ All notable changes to this project are listed here. Versions follow [Semantic V
   `docs/guide/commands.md`. Every pointer to "Use it for your setup" now names `docs/guide/setup.md`.
 - `scripts/record-demo.ts` retakes `docs/assets/demo.gif` from `docs/assets/demo.html` with real command output
   (`--frames` for a quick look, `--mp4` for a video); `scripts/shoot-panel.ts` retakes the panel screenshots.
+- `repo_files = "<dir>"` in a plugin copies that directory's `README.md`, `README.zh-CN.md` and `LICENSE` to the root
+  of the plugin repository, so a published plugin can have a front page and a license.
 - Vendored third-party skills: `vendor = ["name"]` in a plugin copies those `skill_sources` byte for byte from the
   local copy into `skills/<name>/`, with `UPSTREAM.md` (source, URL, path, upstream and local git tree ids,
   modified) and `UPSTREAM-LICENSE` inside the folder and a `vendor.json` index at the root. They leave

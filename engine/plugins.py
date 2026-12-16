@@ -41,6 +41,10 @@ Manifest contract:
   skill_sources = ["name"]                    # third-party skills, recorded by upstream (no copy)
   vendor = ["name"]                           # those of skill_sources copied instead: skills/<name>/ from the
                                               # local copy, with UPSTREAM.md, UPSTREAM-LICENSE and vendor.json
+  repo_files = "../profiles/<plugin>"         # directory of the repository's own front-page files, copied to
+                                              # the plugin root: only README.md, README.zh-CN.md and LICENSE.
+                                              # Publishing mirrors the build exactly, so a README added by hand
+                                              # in the repository would be deleted by the next publish
   env = ["VAR"]                               # environment variable names it needs, never values
   repo = "https://..."                        # its git repository; unset until it exists
   output = "~/..."                            # optional; default <state dir>/plugins/<name>
@@ -837,6 +841,38 @@ def _rules_file_errors(manifest: dict, lbl: str, spec: dict, vis: str) -> list:
     return errs
 
 
+REPO_FILES = ("LICENSE", "README.md", "README.zh-CN.md")
+REPO_FILES_IGNORED = (".DS_Store",)
+
+
+def _repo_files_errors(manifest: dict, lbl: str, spec: dict) -> list:
+    """A plugin's `repo_files` directory holds REPO_FILES and nothing else, so a private note left beside
+    them is an error instead of a file that silently stays behind (or, worse, gets published)."""
+    rf = spec.get("repo_files")
+    if not isinstance(rf, str):
+        return []
+    d = _resolve(manifest, rf)
+    if not d.is_dir():
+        return [(f"{lbl} 的 repo_files 不是目录", "创建该目录（相对清单目录）并放进 README.md、LICENSE，或删掉 repo_files")]
+    errs = []
+    entries = sorted(p for p in d.iterdir() if p.name not in REPO_FILES_IGNORED)
+    if not entries:
+        errs.append((f"{lbl} 的 repo_files 目录是空的", f"放进 {list(REPO_FILES)} 里的文件，或删掉 repo_files"))
+    bad = [_shown(p.name) for p in entries if p.name not in REPO_FILES or p.is_symlink() or not p.is_file()]
+    if bad:
+        errs.append((f"{lbl} 的 repo_files 目录里有不能带的内容 {bad[:3]}", f"只放普通文件 {list(REPO_FILES)}，其余移走"))
+    return errs
+
+
+def repo_files(manifest: dict, spec: dict) -> dict:
+    """{name: (bytes, False)} of the plugin's `repo_files`; validated by _repo_files_errors before."""
+    rf = spec.get("repo_files")
+    if not isinstance(rf, str):
+        return {}
+    d = _resolve(manifest, rf)
+    return {n: ((d / n).read_bytes(), False) for n in REPO_FILES if (d / n).is_file()}
+
+
 def plugin_errors(manifest: dict, name: str, spec) -> list:
     """(message, fix) pairs for one [plugins.<name>] table. Messages never echo a value that could be a
     secret (see _shown)."""
@@ -845,7 +881,7 @@ def plugin_errors(manifest: dict, name: str, spec) -> list:
         return [(f"{lbl} 不是表", f"写成 {lbl} 表，带 visibility、sections、skills 等字段")]
     errs = []
     known = {"visibility", "description", "version", "sections", "omit", "rules_file", "skills", "skill_sources",
-             "vendor", "company_skills", "privacy_reviewed", "env", "repo", "output"}
+             "vendor", "company_skills", "repo_files", "privacy_reviewed", "env", "repo", "output"}
     extra = sorted(k for k in set(spec) - known)
     if extra:
         errs.append((f"{lbl} 有未知字段 {[_shown(k) for k in extra]}", f"只用 {sorted(known)}；密钥值不要写进清单"))
@@ -856,7 +892,7 @@ def plugin_errors(manifest: dict, name: str, spec) -> list:
         errs.append((f"{lbl} 的 visibility 无效（现在是 {_shown(vis)}）",
                      "写成 " + " / ".join(f"\"{k}\"（{v}）" for k, v in VISIBILITY.items()) + "，不写按本机处理"))
     vis = visibility(spec)
-    for key in ("description", "version", "repo", "output", "rules_file"):
+    for key in ("description", "version", "repo", "output", "rules_file", "repo_files"):
         if key in spec and (not isinstance(spec[key], str) or not spec[key]):
             errs.append((f"{lbl} 的 {key} 不是非空字符串", f"写成 {key} = \"...\"，用不到就删掉"))
     if isinstance(spec.get("output"), str) and spec["output"] and not spec["output"].startswith("~/"):
@@ -893,6 +929,7 @@ def plugin_errors(manifest: dict, name: str, spec) -> list:
     if len(set(spec.get("sections", []))) != len(spec.get("sections", [])):
         errs.append((f"{lbl} 的 sections 有重复项", "每个章节只写一次"))
     errs += _rules_file_errors(manifest, lbl, spec, vis)
+    errs += _repo_files_errors(manifest, lbl, spec)
     for i, var in enumerate(spec.get("env", []), 1):
         if not ENV_VAR_RE.match(var) or looks_secret(var):
             errs.append((f"{lbl} 的 env 第 {i} 项不是变量名（值不显示）", "只写变量名，如 GITHUB_TOKEN，不写值"))
@@ -1499,6 +1536,7 @@ def render_plugin(manifest: dict, name: str, rules_text) -> dict:
     version = spec.get("version") or DEFAULT_VERSION
     desc = spec.get("description") or f"agent-env 插件 {name}"
     files = {"AGENTS.md": (agents_md(manifest, name, rules_text).encode("utf-8"), False)}
+    files.update(repo_files(manifest, spec))
     files.update(_skill_files(manifest, name, spec))
     vfiles, vindex = vendored_files(manifest, name, spec)
     files.update(vfiles)

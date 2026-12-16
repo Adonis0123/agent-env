@@ -217,6 +217,43 @@ class BuildTests(PluginBase):
         self.assertEqual((dest / ".git" / "HEAD").read_text(), "ref\n", "a repository's .git survives a rebuild")
 
 
+class RepoFilesTests(PluginBase):
+    """A plugin's `repo_files`: README and LICENSE that survive publishing, and nothing else."""
+
+    def setUp(self):
+        super().setUp()
+        self.dir = self.root / "front"
+        self.dir.mkdir()
+        (self.dir / "README.md").write_text("# Pub\n\nSee [the skill](skills/own-skill/SKILL.md).\n", encoding="utf-8")
+        (self.dir / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+        self.spec = {**PUBLIC, "repo_files": str(self.dir)}
+
+    def test_copied_to_the_root_byte_for_byte(self):
+        m = self.setup({"pub": self.spec, "per": PERSONAL})
+        (self.dir / ".DS_Store").write_bytes(b"\x00")
+        files = plugins.render_plugin(m, "pub", self.rules())
+        self.assertEqual(files["LICENSE"], (b"MIT License\n", False))
+        self.assertEqual(files["README.md"][0], (self.dir / "README.md").read_bytes())
+        self.assertNotIn("README.zh-CN.md", files)
+        self.assertNotIn(".DS_Store", files)
+
+    def test_other_files_and_a_missing_directory_fail_check(self):
+        (self.dir / "notes.md").write_text("private\n", encoding="utf-8")
+        m = self.setup({"pub": self.spec, "per": PERSONAL})
+        self.assertTrue(any("notes.md" in f for f in self.fails()))
+        with self.assertRaises(plugins.PluginError):
+            plugins.render_plugin(m, "pub", self.rules())
+        self.setup({"pub": {**PUBLIC, "repo_files": str(self.root / "absent")}, "per": PERSONAL})
+        self.assertTrue(any("repo_files" in f for f in self.fails()))
+
+    def test_readme_gets_the_privacy_and_outside_path_checks(self):
+        m = self.setup({"pub": self.spec, "per": PERSONAL})
+        for text in ("Mail bob@mailhost.io\n", "See `docs/missing.md`.\n"):
+            (self.dir / "README.md").write_text(text, encoding="utf-8")
+            with self.assertRaises(plugins.PluginError):
+                plugins.render_plugin(m, "pub", self.rules())
+
+
 class PrivacyTests(PluginBase):
     def hits_for(self, vis, body):
         self.skill("own-skill", "Does its own thing.", body=body)
