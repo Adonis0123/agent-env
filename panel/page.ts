@@ -444,8 +444,8 @@ export const CSS = `
   @keyframes spin { to { transform: rotate(360deg); } }
 
   /* stale-while-revalidate: non-blocking refresh hint next to Refresh, failure banner over snapshot, cold-start skeleton */
-  .refresh-status { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: var(--kit-muted); }
-  .refresh-status.is-error { color: var(--kit-fail); }
+  .refresh-note { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: var(--kit-muted); }
+  .refresh-note.is-error { color: var(--kit-fail); }
   .refresh-sep { color: var(--kit-faint); }
   .refresh-at { color: var(--kit-faint); font-variant-numeric: tabular-nums; }
   .refresh-fail { margin-top: 12px; padding: 14px 18px; }
@@ -709,9 +709,9 @@ export function refreshStatusHtml(ctx: Ctx, status: RefreshStatus): string {
   const when = status.snapshotAt ? formatSnapshotTime(status.snapshotAt, ctx.lang, ctx.now, t("today"), t("time unknown")) : "";
   const at = when ? `<span class="refresh-sep" aria-hidden="true">·</span><span class="refresh-at">${esc(t("Last snapshot {time}", { time: when }))}</span>` : "";
   if (status.state === "error") {
-    return `<span class="refresh-status is-error" role="status" aria-live="polite" data-refresh-status="error"><span>${esc(t("Refresh failed"))}</span>${at}</span>`;
+    return `<span class="refresh-note is-error" role="status" aria-live="polite" data-refresh-status="error"><span>${esc(t("Refresh failed"))}</span>${at}</span>`;
   }
-  return `<span class="refresh-status is-checking" role="status" aria-live="polite" data-refresh-status="checking"><span class="spinner spinner-sm" aria-hidden="true"></span><span>${esc(t("Checking latest status in background…"))}</span>${at}</span>`;
+  return `<span class="refresh-note is-checking" role="status" aria-live="polite" data-refresh-status="checking"><span class="spinner spinner-sm" aria-hidden="true"></span><span>${esc(t("Checking latest status in background…"))}</span>${at}</span>`;
 }
 
 /** The header: the page title (for screen readers under the portal's bar), the headline, refresh, and the batch
@@ -1761,7 +1761,7 @@ function pageScript(cfg: { base: string; lang: "zh" | "en"; snapshotKey: string;
     if (btn) btn.disabled = state === "checking";
     if (!state || !acts) return;
     const el = document.createElement("span");
-    el.className = `refresh-status is-${state}`;
+    el.className = `refresh-note is-${state}`;
     el.setAttribute("role", "status");
     el.setAttribute("aria-live", "polite");
     el.dataset.refreshStatus = state;

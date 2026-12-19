@@ -697,7 +697,7 @@ test("stale-while-revalidate server side: cold start shows structured skeleton, 
   assert.match(warm.body, /id="content" data-snapshot-source="server" data-snapshot-at="2026-11-09T10:00:00\.000Z"/);
   assert.doesNotMatch(warm.body, /<div class="skeleton"[^>]*data-skeleton><div class="sk-tabs"/);
   assert.match(warm.body, /<article class="machine" data-env="mac">/);
-  assert.match(warm.body, /<span class="refresh-status is-checking" role="status" aria-live="polite" data-refresh-status="checking">.*?正在后台检查最新状态….*?上次快照 今天 \d\d:\d\d<\/span><\/span><button type="button" class="lt-btn lt-btn-sm lt-btn-ghost" data-refresh disabled>刷新<\/button>/s);
+  assert.match(warm.body, /<span class="refresh-note is-checking" role="status" aria-live="polite" data-refresh-status="checking">.*?正在后台检查最新状态….*?上次快照 今天 \d\d:\d\d<\/span><\/span><button type="button" class="lt-btn lt-btn-sm lt-btn-ghost" data-refresh disabled>刷新<\/button>/s);
 
   // 4. A later /fragment failure reports X-Env-Status: error and does NOT wipe the cached server snapshot
   writeFileSync(file, "not valid json");
@@ -1243,4 +1243,5 @@ test("stale-while-revalidate styles obey shared token and motion constraints", a
   assert.doesNotMatch(block, /#[0-9a-f]{3,8}\b|rgb\(|rgba\(|hsl\(|hsla\(/i, "no hardcoded colors in new styles");
   assert.doesNotMatch(block, /transition:\s*all\b/i, "no transition: all");
   assert.doesNotMatch(block, /\.lt-[\w-]+\s*\{/, "never restyle .lt-*");
+  assert.doesNotMatch(block, /\.[\w-]+-(?:status|badge|pill|tag|chip)\b/, "avoid class names ending in status/badge/pill/tag/chip that trip portal own-button checks");
 });
