@@ -10,7 +10,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { type FileSet, fileSet, isFileId, readPreview } from "./files.ts";
 import { type Lang, translator } from "./i18n.ts";
 import { contentHtml, type Ctx, fragmentPage, layout, type RefreshStatus } from "./page.ts";
-import { loadStatus, type LoadOk, type LoadResult, workFolders, type WorkFolders } from "./source.ts";
+import { DEFAULT_COMMAND, loadStatus, type LoadOk, type LoadResult, workFolders, type WorkFolders } from "./source.ts";
 
 interface PanelTheme {
   colorScheme?: "auto" | "light" | "dark";
@@ -34,6 +34,9 @@ export interface PanelOptions {
   command?: string[];
   /** How long to wait for the CLI before showing a timeout, in ms (default 120 000). */
   timeoutMs?: number;
+  /** Add `--fetch` to a load at most this often, in ms, so snapshots other machines pushed show up without a manual
+   *  git fetch. Default 15 minutes with the built-in command, 0 (never) with `command`; 0 turns it off. */
+  fetchEveryMs?: number;
   /** A status JSON file to show instead of running the CLI; default $AGENT_ENV_STATUS_FILE. */
   statusFile?: string;
   /** Home folder to hide from pages (default $HOME). */
@@ -47,6 +50,7 @@ export interface PanelOptions {
 }
 
 export const VERSION = "0.1.0";
+export const FETCH_EVERY_MS = 15 * 60_000;
 
 /** Portal hook: the login shell's environment, so the CLI finds python3 and git like in a terminal. */
 export function createRuntime(o: { env?: NodeJS.ProcessEnv } = {}) {
@@ -76,6 +80,10 @@ export function createPanelHandler(options: PanelOptions) {
   const recent: FileSet[] = [];
   /** Last successful status snapshot held in memory so subsequent opens render immediately while refreshing in background. */
   let cachedOk: { result: LoadOk; fetchedAt: number } | null = null;
+  const fetchEveryMs = options.fetchEveryMs ?? (options.command ? 0 : FETCH_EVERY_MS);
+  /** When the last load that asked for `--fetch` started; counted from the attempt, so an offline machine is not
+   *  retried on every open. */
+  let fetchedRemoteAt: number | null = null;
   const hide = (s: string) => (home && home !== "/" ? s.split(home + "/").join("~/") : s);
 
   const send = (res: ServerResponse, status: number, type: string, body: string, extra: Record<string, string> = {}, head = false) => {
@@ -103,7 +111,12 @@ export function createPanelHandler(options: PanelOptions) {
     } catch {
       // keep the process environment
     }
-    const result = await loadStatus({ command: options.command, statusFile, env, timeoutMs: options.timeoutMs });
+    let command = options.command;
+    if (!statusFile && fetchEveryMs > 0 && (fetchedRemoteAt === null || now() - fetchedRemoteAt >= fetchEveryMs)) {
+      fetchedRemoteAt = now();
+      command = [...(command ?? DEFAULT_COMMAND), "--fetch"];
+    }
+    const result = await loadStatus({ command, statusFile, env, timeoutMs: options.timeoutMs });
     const checkedAt = now();
     if (result.ok) cachedOk = { result, fetchedAt: checkedAt };
     return { result, checkedAt };

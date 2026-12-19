@@ -358,6 +358,27 @@ test("CLI exits non-zero but prints the status: the status is shown", async () =
   assert.match(await fragment(), /1 thing to handle/);
 });
 
+test("fetchEveryMs: --fetch on the first load, then at most once per period", async () => {
+  const log = join(mkdtempSync(join(tmpdir(), "env-fetch-")), "args.log");
+  const bin = script(`echo "$*" >> '${log}'; cat '${FIX("drift")}'`);
+  let t = NOW;
+  const { fragment } = await serve({ command: [bin, "status"], fetchEveryMs: 15 * 60_000, now: () => t });
+  await fragment();
+  t += 60_000;
+  await fragment();
+  t += 15 * 60_000;
+  assert.match(await fragment(), /1 thing to handle/, "the page still renders the status");
+  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["status --fetch", "status", "status --fetch"]);
+});
+
+test("fetchEveryMs: a given command does not fetch unless asked, and 0 never fetches", async () => {
+  const log = join(mkdtempSync(join(tmpdir(), "env-fetch-")), "args.log");
+  const bin = script(`echo "$*" >> '${log}'; cat '${FIX("drift")}'`);
+  await (await serve({ command: [bin, "status"] })).fragment();
+  await (await serve({ command: [bin, "status"], fetchEveryMs: 0 })).fragment();
+  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["status", "status"]);
+});
+
 test("slow CLI (25 s) still answers under the default timeout", { timeout: 60_000 }, async () => {
   const bin = script(`sleep 25; cat '${FIX("drift")}'`);
   const { fragment } = await serve({ command: [bin] });

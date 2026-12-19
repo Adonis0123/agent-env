@@ -67,6 +67,10 @@ All notable changes to this project are listed here. Versions follow [Semantic V
 
 ### Fixed
 
+- The Environments panel no longer shows another machine's old report until someone fetches by hand: it adds
+  `--fetch` to its status load at most every 15 minutes (`fetchEveryMs`, default off when a `command` is given,
+  0 turns it off). `status --fetch` now never prompts and gives up after 30 seconds, stopping the ssh it started,
+  so an unreachable remote leaves one error line instead of holding the page past its timeout.
 - The 插件 tab no longer shows a stale repository cache: `plugin publish` marks a repository it pushed to as not
   empty, and `status --all` re-asks (within 4 seconds) only the repositories the cache lacks, such as a renamed
   one, or last answered over 24 hours ago. A host that cannot be reached leaves the cache as it was.

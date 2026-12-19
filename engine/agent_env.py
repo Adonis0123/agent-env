@@ -41,6 +41,7 @@ import json  # noqa: E402
 import os  # noqa: E402
 import re  # noqa: E402
 import shutil  # noqa: E402
+import signal  # noqa: E402
 import subprocess  # noqa: E402
 import unicodedata  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
@@ -403,13 +404,38 @@ def _branch_ref(env: str) -> str:
     return f"refs/heads/{BRANCH_PREFIX}{env}"
 
 
+FETCH_TIMEOUT_S = 30
+
+
+def fetch_status_branches(repo: Path, remote: str) -> None:
+    """Fetch `<remote>/status/*`. Never prompts and gives up after FETCH_TIMEOUT_S: the panel runs this unattended,
+    and a hung ssh or credential prompt would otherwise hold the whole status past the panel's timeout."""
+    # GIT_SSH_COMMAND is left alone so a configured core.sshCommand still applies.
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "SSH_ASKPASS_REQUIRE": "never"}
+    args = ["fetch", remote, f"+refs/heads/{BRANCH_PREFIX}*:refs/remotes/{remote}/{BRANCH_PREFIX}*"]
+    # Own process group: on timeout the ssh that git started is stopped too, not left running.
+    proc = subprocess.Popen(["git", "-C", str(repo), *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=FETCH_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        raise AgentEnvError(f"git fetch {remote} 超过 {FETCH_TIMEOUT_S} 秒没有完成") from None
+    if proc.returncode != 0:
+        raise AgentEnvError(f"git {' '.join(args)} 失败：{(err or out).strip()}")
+
+
 def read_branches(repo: Path, manifest: dict, live_env: str, fetch=False, remote="origin", skip=()):
     """(environment statuses, errors) from local and `<remote>/` status branches; `skip` names
     environments already checked live here."""
     errors = []
     if fetch:
         try:
-            git(repo, "fetch", remote, f"+refs/heads/{BRANCH_PREFIX}*:refs/remotes/{remote}/{BRANCH_PREFIX}*")
+            fetch_status_branches(repo, remote)
         except (AgentEnvError, OSError) as exc:
             errors.append({"env": "", "message": f"fetch 状态分支失败：{exc}",
                            "fix": f"确认 {remote} 可访问后重跑 bin/agent-env status --json --all --fetch"})

@@ -10,7 +10,7 @@ ends with 修复： and how to fix it.
 | `check` | validate the manifest: sections, docs, hooks, environments, plugins, targets, MCP, names |
 | `render --target <id> [--check \| --write]` | print, compare or write a generated or composed rules file (snapshots before writing) |
 | `doctor [--env <name>] [--json]` | check every expectation of every target in an environment; an `--env` name that is neither declared in `[environments]` nor used as `env` by a target fails (exit 1) and lists the names that are (also for `status` and `eval`) |
-| `status --json [--all] [--commit [--push]]` | the same as JSON (`docs/status-schema.md`); `--all` merges every `status/<env>` branch |
+| `status --json [--all] [--fetch] [--commit [--push]]` | the same as JSON (`docs/status-schema.md`); `--all` merges every `status/<env>` branch; `--fetch` first fetches the remote `status/*` branches (no prompt, 30-second limit; the panel does this at most every 15 minutes) |
 | `rollback [--target <id>]` | restore the latest snapshot |
 | `deliver --target <id> [--dry-run \| --yes]` | install the puller on a remote-exec host, or deliver a file to it |
 | `eval [--target <id>]` | behaviour spot checks per target |

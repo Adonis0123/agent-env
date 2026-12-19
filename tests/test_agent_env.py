@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -564,6 +565,20 @@ class StatusTests(Base):
         self.assertEqual(validate_all_status(a), [])
         self.assertEqual([e["env"] for e in a["errors"]], ["other"])
         self.assertIn("status --commit", a["errors"][0]["fix"])
+
+    def test_all_fetch_that_hangs_times_out_into_an_error(self):
+        git(self.repo, "remote", "add", "origin", "ssh://example.invalid/repo.git")
+        hang = {"GIT_SSH_COMMAND": "sh -c 'sleep 10' fake-ssh"}
+        with mock.patch.object(agent_env, "FETCH_TIMEOUT_S", 1), mock.patch.dict(os.environ, hang):
+            started = time.monotonic()
+            a = agent_env.all_status(self.manifest, "test", self.repo, fetch=True)
+        self.assertLess(time.monotonic() - started, 8)
+        self.assertEqual(validate_all_status(a), [])
+        fetch_errors = [e for e in a["errors"] if "fetch" in e["message"]]
+        self.assertEqual(len(fetch_errors), 1)
+        self.assertIn("1 秒", fetch_errors[0]["message"])
+        self.assertIn("--fetch", fetch_errors[0]["fix"])
+        self.assertEqual({e["env"] for e in a["environments"]}, {"test"})
 
     def test_status_cli_json_all(self):
         out, err = io.StringIO(), io.StringIO()
