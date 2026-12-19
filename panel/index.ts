@@ -9,8 +9,8 @@ import { homedir } from "node:os";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { type FileSet, fileSet, isFileId, readPreview } from "./files.ts";
 import { type Lang, translator } from "./i18n.ts";
-import { contentHtml, type Ctx, fragmentPage, layout } from "./page.ts";
-import { loadStatus, type LoadResult, workFolders, type WorkFolders } from "./source.ts";
+import { contentHtml, type Ctx, fragmentPage, layout, type RefreshStatus } from "./page.ts";
+import { loadStatus, type LoadOk, type LoadResult, workFolders, type WorkFolders } from "./source.ts";
 
 interface PanelTheme {
   colorScheme?: "auto" | "light" | "dark";
@@ -74,6 +74,8 @@ export function createPanelHandler(options: PanelOptions) {
    *  list is empty and nothing is read until a page is drawn again: the page says it is out of date. */
   const RENDERS = 8;
   const recent: FileSet[] = [];
+  /** Last successful status snapshot held in memory so subsequent opens render immediately while refreshing in background. */
+  let cachedOk: { result: LoadOk; fetchedAt: number } | null = null;
   const hide = (s: string) => (home && home !== "/" ? s.split(home + "/").join("~/") : s);
 
   const send = (res: ServerResponse, status: number, type: string, body: string, extra: Record<string, string> = {}, head = false) => {
@@ -93,7 +95,7 @@ export function createPanelHandler(options: PanelOptions) {
     return /^zh|,\s*zh/i.test(String(req.headers["accept-language"] ?? "zh")) ? "zh" : "en";
   }
 
-  function load(): Promise<LoadResult> {
+  async function load(): Promise<{ result: LoadResult; checkedAt: number }> {
     let env: NodeJS.ProcessEnv = process.env;
     try {
       const rt = options.runtime?.();
@@ -101,7 +103,18 @@ export function createPanelHandler(options: PanelOptions) {
     } catch {
       // keep the process environment
     }
-    return loadStatus({ command: options.command, statusFile, env, timeoutMs: options.timeoutMs });
+    const result = await loadStatus({ command: options.command, statusFile, env, timeoutMs: options.timeoutMs });
+    const checkedAt = now();
+    if (result.ok) cachedOk = { result, fetchedAt: checkedAt };
+    return { result, checkedAt };
+  }
+
+  function renderBody(ctx: Ctx, r: LoadResult, refreshStatus?: RefreshStatus): string {
+    const files = fileSet(home);
+    const body = hide(contentHtml({ ...ctx, files }, r, r.ok && statusFile ? r.from : undefined, refreshStatus));
+    recent.unshift(files);
+    recent.length = Math.min(recent.length, RENDERS);
+    return body;
   }
 
   /** Found once, with the login shell's environment (AGENT_ENV_MANIFEST may name the manifest). */
@@ -154,7 +167,7 @@ export function createPanelHandler(options: PanelOptions) {
       return true;
     }
     if (url.pathname === "/api/status") {
-      const r = await load();
+      const { result: r } = await load();
       json(res, r.ok ? 200 : 502, r, head);
       return true;
     }
@@ -172,18 +185,19 @@ export function createPanelHandler(options: PanelOptions) {
       return true;
     }
     if (url.pathname === "/fragment") {
-      const r = await load();
-      const files = fileSet(home);
-      const body = hide(contentHtml({ ...ctx, files }, r, r.ok && statusFile ? r.from : undefined));
-      recent.unshift(files);
-      recent.length = Math.min(recent.length, RENDERS);
+      const { result: r, checkedAt } = await load();
+      const body = renderBody(ctx, r);
       const whole = req.headers["x-env-fragment"] === "1" ? body : fragmentPage(ctx, body, schemeNow);
-      send(res, 200, "text/html; charset=utf-8", whole, htmlHeaders(), head);
+      const extra: Record<string, string> = { ...htmlHeaders(), "X-Env-Status": r.ok ? "ok" : "error" };
+      if (r.ok) extra["X-Env-Checked-At"] = new Date(checkedAt).toISOString();
+      send(res, 200, "text/html; charset=utf-8", whole, extra, head);
       return true;
     }
     if (url.pathname === "/" || url.pathname === "/index.html") {
       const nonce = randomBytes(12).toString("base64");
-      send(res, 200, "text/html; charset=utf-8", layout({ ctx, nonce, scheme: schemeNow, headerBar }), htmlHeaders(nonce), head);
+      const snapshotAt = cachedOk ? new Date(cachedOk.fetchedAt).toISOString() : undefined;
+      const initialHtml = cachedOk ? renderBody(ctx, cachedOk.result, { state: "checking", snapshotAt }) : undefined;
+      send(res, 200, "text/html; charset=utf-8", layout({ ctx, nonce, scheme: schemeNow, headerBar, initialHtml, snapshotAt }), htmlHeaders(nonce), head);
       return true;
     }
     send(res, 404, "text/plain; charset=utf-8", "not found", {}, head);

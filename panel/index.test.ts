@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import vm from "node:vm";
 import { createPanelHandler, type PanelOptions } from "./index.ts";
 
 const NOW = Date.parse("2026-11-09T08:00:00Z");
@@ -662,4 +663,584 @@ test("no personal manifest found: the engine's folder is not called yours; the p
   assert.equal(fact.command_prefix, "AGENT_ENV_MANIFEST=/home/example-user/mine/h.toml");
   assert.doesNotMatch(String(fact.env), /AGENT_ENV_MANIFEST/, "the fact's own env (the environment's name) is untouched");
   assert.equal(JSON.parse(unesc(/<textarea id="fact-plugins" hidden readonly>(.*?)<\/textarea>/s.exec(withEnv)![1])).manifest, "/home/example-user/mine/h.toml");
+});
+
+// ---- stale-while-revalidate: cached snapshot, background refresh, cold-start skeleton, failure retention ----
+
+test("stale-while-revalidate server side: cold start shows structured skeleton, warm open renders snapshot immediately and keeps it when a later refresh fails", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "env-swr-"));
+  const file = join(dir, "status.json");
+  writeFileSync(file, readFileSync(FIX5("issues"), "utf8"));
+  let clock = NOW5;
+  const { get } = await serve({ statusFile: file, lang: "zh", now: () => clock });
+
+  // 1. Cold start: no cached snapshot yet -> structured skeleton, never the old lone dashed loading box
+  const cold = await get("/");
+  assert.equal(cold.status, 200);
+  assert.match(cold.body, /id="content" data-snapshot-source="cold"/);
+  assert.match(cold.body, /data-skeleton/);
+  assert.match(cold.body, /class="sk-tabs"/);
+  assert.equal([...cold.body.matchAll(/<section class="sk-card">/g)].length, 3);
+  assert.match(cold.body, /正在检查各台机器…/);
+  assert.doesNotMatch(cold.body, /class="empty loading"/);
+
+  // 2. First successful /fragment populates server snapshot cache and returns metadata headers
+  const frag1 = await get("/fragment", { headers: { "x-env-fragment": "1" } });
+  assert.equal(frag1.status, 200);
+  assert.equal(frag1.headers["x-env-status"], "ok");
+  assert.equal(frag1.headers["x-env-checked-at"], new Date(NOW5).toISOString());
+
+  // 3. Subsequent GET / renders full machine cards immediately with non-blocking checking hint + snapshot time
+  clock = NOW5 + 60_000;
+  const warm = await get("/");
+  assert.equal(warm.status, 200);
+  assert.match(warm.body, /id="content" data-snapshot-source="server" data-snapshot-at="2026-11-09T10:00:00\.000Z"/);
+  assert.doesNotMatch(warm.body, /<div class="skeleton"[^>]*data-skeleton><div class="sk-tabs"/);
+  assert.match(warm.body, /<article class="machine" data-env="mac">/);
+  assert.match(warm.body, /<span class="refresh-status is-checking" role="status" aria-live="polite" data-refresh-status="checking">.*?正在后台检查最新状态….*?上次快照 今天 \d\d:\d\d<\/span><\/span><button type="button" class="lt-btn lt-btn-sm lt-btn-ghost" data-refresh disabled>刷新<\/button>/s);
+
+  // 4. A later /fragment failure reports X-Env-Status: error and does NOT wipe the cached server snapshot
+  writeFileSync(file, "not valid json");
+  const failed = await get("/fragment", { headers: { "x-env-fragment": "1" } });
+  assert.equal(failed.status, 200);
+  assert.equal(failed.headers["x-env-status"], "error");
+  assert.equal(failed.headers["x-env-checked-at"], undefined);
+  assert.match(failed.body, /data-failure="not-json"/);
+  const stillWarm = await get("/");
+  assert.match(stillWarm.body, /data-snapshot-source="server"/);
+  assert.match(stillWarm.body, /<article class="machine" data-env="mac">/);
+});
+
+/** Minimal DOM harness to execute the real inline <script> produced by layout() inside node:vm. */
+function runPageScript(
+  pageHtml: string,
+  opts: {
+    storage?: Map<string, string>;
+    fetchImpl: (url: string, init?: unknown) => Promise<{ ok: boolean; status: number; headers?: { get: (k: string) => string | null }; text: () => Promise<string> }>;
+  },
+) {
+  const VOID = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
+  const toKebab = (s: string) => s.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
+
+  class FakeEl {
+    tagName: string;
+    attrs = new Map<string, string>();
+    children: FakeEl[] = [];
+    parentElement: FakeEl | null = null;
+    style: Record<string, string> = {};
+    listeners = new Map<string, Array<(e: unknown) => void>>();
+    private _text = "";
+    content?: FakeEl;
+
+    constructor(tag: string) {
+      this.tagName = tag.toUpperCase();
+      if (this.tagName === "TEMPLATE") this.content = new FakeEl("#fragment");
+    }
+    get id() { return this.attrs.get("id") ?? ""; }
+    set id(v: string) { this.attrs.set("id", v); }
+    get className() { return this.attrs.get("class") ?? ""; }
+    set className(v: string) { this.attrs.set("class", v); }
+    get hidden() { return this.attrs.has("hidden"); }
+    set hidden(v: boolean) { if (v) this.attrs.set("hidden", ""); else this.attrs.delete("hidden"); }
+    get disabled() { return this.attrs.has("disabled"); }
+    set disabled(v: boolean) { if (v) this.attrs.set("disabled", ""); else this.attrs.delete("disabled"); }
+    get tabIndex() { return Number(this.attrs.get("tabindex") ?? 0); }
+    set tabIndex(v: number) { this.attrs.set("tabindex", String(v)); }
+    get offsetWidth() { return 0; }
+    get firstElementChild() { return this.children.find((c) => c.tagName !== "#TEXT") ?? null; }
+    get textContent(): string {
+      return this.tagName === "#TEXT" ? this._text : this.children.map((c) => c.textContent).join("");
+    }
+    set textContent(v: string) {
+      if (this.tagName === "#TEXT") {
+        this._text = String(v ?? "");
+      } else {
+        this.children = [];
+        const s = String(v ?? "");
+        if (s) {
+          const t = new FakeEl("#text");
+          t._text = s;
+          t.parentElement = this;
+          this.children.push(t);
+        }
+      }
+    }
+    get classList() {
+      const list = () => (this.className || "").split(/\s+/).filter(Boolean);
+      return {
+        contains: (c: string) => list().includes(c),
+        add: (...cs: string[]) => {
+          const s = new Set(list());
+          for (const c of cs) if (c) s.add(c);
+          this.className = [...s].join(" ");
+        },
+        remove: (...cs: string[]) => {
+          this.className = list().filter((x) => !cs.includes(x)).join(" ");
+        },
+        toggle: (c: string, force?: boolean) => {
+          const on = force ?? !list().includes(c);
+          if (on) this.classList.add(c); else this.classList.remove(c);
+          return on;
+        },
+      };
+    }
+    get dataset(): Record<string, string | undefined> {
+      const self = this;
+      return new Proxy({} as Record<string, string | undefined>, {
+        get: (_, prop: string) => self.attrs.get(`data-${toKebab(prop)}`),
+        set: (_, prop: string, val: string) => {
+          self.attrs.set(`data-${toKebab(prop)}`, String(val));
+          return true;
+        },
+        deleteProperty: (_, prop: string) => {
+          self.attrs.delete(`data-${toKebab(prop)}`);
+          return true;
+        },
+      });
+    }
+    setAttribute(k: string, v: string) { this.attrs.set(k.toLowerCase(), String(v)); }
+    getAttribute(k: string) { return this.attrs.get(k.toLowerCase()) ?? null; }
+    removeAttribute(k: string) { this.attrs.delete(k.toLowerCase()); }
+    getBoundingClientRect() { return { left: 0, right: 80, top: 0, bottom: 32, width: 80, height: 32 }; }
+    addEventListener(type: string, fn: (e: unknown) => void) {
+      const arr = this.listeners.get(type) ?? [];
+      arr.push(fn);
+      this.listeners.set(type, arr);
+    }
+    dispatch(type: string, event: Record<string, unknown>) {
+      for (const fn of this.listeners.get(type) ?? []) fn(event);
+    }
+    append(...nodes: FakeEl[]) {
+      for (const n of nodes) {
+        n.remove();
+        n.parentElement = this;
+        this.children.push(n);
+      }
+    }
+    appendChild(n: FakeEl) {
+      this.append(n);
+      return n;
+    }
+    prepend(...nodes: FakeEl[]) {
+      for (const n of nodes.reverse()) {
+        n.remove();
+        n.parentElement = this;
+        this.children.unshift(n);
+      }
+    }
+    insertBefore(node: FakeEl, ref: FakeEl | null) {
+      node.remove();
+      node.parentElement = this;
+      const i = ref ? this.children.indexOf(ref) : -1;
+      if (i < 0) this.children.push(node);
+      else this.children.splice(i, 0, node);
+      return node;
+    }
+    after(...nodes: FakeEl[]) {
+      if (!this.parentElement) return;
+      const siblings = this.parentElement.children;
+      const i = siblings.indexOf(this);
+      if (i < 0) return;
+      let pos = i + 1;
+      for (const n of nodes) {
+        n.remove();
+        n.parentElement = this.parentElement;
+        siblings.splice(pos++, 0, n);
+      }
+    }
+    replaceWith(node: FakeEl) {
+      if (!this.parentElement) return;
+      const siblings = this.parentElement.children;
+      const i = siblings.indexOf(this);
+      if (i < 0) return;
+      node.remove();
+      node.parentElement = this.parentElement;
+      siblings[i] = node;
+      this.parentElement = null;
+    }
+    remove() {
+      if (!this.parentElement) return;
+      const siblings = this.parentElement.children;
+      const i = siblings.indexOf(this);
+      if (i >= 0) siblings.splice(i, 1);
+      this.parentElement = null;
+    }
+    contains(other: FakeEl | null): boolean {
+      let cur = other;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    }
+    matches(sel: string): boolean {
+      return sel.split(",").some((part) => this._matchChain(part.trim()));
+    }
+    private _matchChain(chain: string): boolean {
+      const parts = chain.split(/\s*>\s*|\s+/).filter(Boolean);
+      const isDirect = /\s*>\s*/.test(chain);
+      if (!this._matchSimple(parts[parts.length - 1])) return false;
+      if (parts.length === 1) return true;
+      let cur = this.parentElement;
+      let idx = parts.length - 2;
+      while (cur && idx >= 0) {
+        if (cur._matchSimple(parts[idx])) {
+          idx--;
+          cur = cur.parentElement;
+        } else if (isDirect) {
+          return false;
+        } else {
+          cur = cur.parentElement;
+        }
+      }
+      return idx < 0;
+    }
+    private _matchSimple(s: string): boolean {
+      // extract :not(...) clauses first
+      let rest = s;
+      const nots: string[] = [];
+      rest = rest.replace(/:not\(([^)]+)\)/g, (_, inner: string) => {
+        nots.push(inner);
+        return "";
+      });
+      for (const n of nots) if (this._matchSimple(n)) return false;
+      const tagM = /^[a-zA-Z][\w-]*/.exec(rest);
+      if (tagM) {
+        if (this.tagName !== tagM[0].toUpperCase()) return false;
+        rest = rest.slice(tagM[0].length);
+      }
+      for (const m of rest.matchAll(/\.([\w-]+)/g)) if (!this.classList.contains(m[1])) return false;
+      for (const m of rest.matchAll(/\[([\w-]+)(?:="([^"]*)")?\]/g)) {
+        const val = this.attrs.get(m[1].toLowerCase());
+        if (val === undefined) return false;
+        if (m[2] !== undefined && val !== m[2]) return false;
+      }
+      return true;
+    }
+    closest(sel: string): FakeEl | null {
+      let cur: FakeEl | null = this;
+      while (cur) {
+        if (cur.matches(sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+    querySelectorAll(sel: string): FakeEl[] {
+      const out: FakeEl[] = [];
+      const walk = (n: FakeEl) => {
+        for (const c of n.children) {
+          if (c.tagName === "#TEXT") continue;
+          if (c.matches(sel)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel: string): FakeEl | null {
+      return this.querySelectorAll(sel)[0] ?? null;
+    }
+    set innerHTML(html: string) {
+      const target = this.tagName === "TEMPLATE" ? this.content! : this;
+      target.children = [];
+      target._text = "";
+      parseInto(html, target);
+    }
+  }
+
+  function parseInto(html: string, root: FakeEl) {
+    const stack: FakeEl[] = [root];
+    const re = /<!--[\s\S]*?-->|<\/([a-zA-Z][\w-]*)\s*>|<([a-zA-Z][\w-]*)((?:\s+[^<>]*?)?)\s*(\/?)>|([^<]+)/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(html))) {
+      const top = stack[stack.length - 1];
+      if (m[1]) {
+        const closeTag = m[1].toUpperCase();
+        for (let i = stack.length - 1; i >= 1; i--) {
+          if (stack[i].tagName === closeTag) {
+            stack.length = i;
+            break;
+          }
+        }
+      } else if (m[2]) {
+        const tag = m[2].toLowerCase();
+        const el = new FakeEl(tag);
+        const attrSrc = m[3] ?? "";
+        for (const am of attrSrc.matchAll(/([\w:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g)) {
+          const val = am[2] ?? am[3] ?? am[4] ?? "";
+          el.setAttribute(am[1], unesc(val));
+        }
+        top.append(el);
+        const selfClose = m[4] === "/" || VOID.has(tag);
+        if (!selfClose && tag !== "script" && tag !== "style") stack.push(el);
+        if (tag === "script" && !selfClose) {
+          const end = html.indexOf("</script>", re.lastIndex);
+          if (end >= 0) {
+            el.textContent = html.slice(re.lastIndex, end);
+            re.lastIndex = end + "</script>".length;
+          }
+        }
+      } else if (m[5]) {
+        const text = unesc(m[5]);
+        if (text) {
+          const t = new FakeEl("#text");
+          t.textContent = text;
+          top.append(t);
+        }
+      }
+    }
+  }
+
+  const contentMatch = /<div id="content"([^>]*)>([\s\S]*?)<\/div><\/main>/.exec(pageHtml);
+  assert.ok(contentMatch, "page contains #content");
+  const content = new FakeEl("div");
+  content.id = "content";
+  for (const am of contentMatch[1].matchAll(/([\w:-]+)(?:="([^"]*)")?/g)) content.setAttribute(am[1], unesc(am[2] ?? ""));
+  content.innerHTML = contentMatch[2];
+
+  const body = new FakeEl("body");
+  body.append(content);
+  const head = new FakeEl("head");
+  const docEl = new FakeEl("html");
+  (docEl as unknown as { clientHeight: number }).clientHeight = 900;
+
+  const storeMap = opts.storage ?? new Map<string, string>();
+  const localStorage = {
+    getItem: (k: string) => storeMap.get(k) ?? null,
+    setItem: (k: string, v: string) => void storeMap.set(k, String(v)),
+    removeItem: (k: string) => void storeMap.delete(k),
+  };
+
+  const doc = {
+    body,
+    head,
+    documentElement: docEl,
+    currentScript: { nonce: "test-nonce" },
+    createElement: (t: string) => new FakeEl(t),
+    getElementById: (id: string) => {
+      if (id === "content") return content;
+      return content.querySelectorAll("*").find((x) => x.id === id) ?? body.querySelectorAll("*").find((x) => x.id === id) ?? null;
+    },
+    addEventListener: () => {},
+  };
+  // allow wildcard querySelectorAll("*") for getElementById lookup
+  const origMatch = FakeEl.prototype.matches;
+  FakeEl.prototype.matches = function (sel: string) {
+    if (sel.trim() === "*") return true;
+    return origMatch.call(this, sel);
+  };
+
+  const win: Record<string, unknown> = {
+    document: doc,
+    localStorage,
+    fetch: opts.fetchImpl,
+    location: { origin: "http://127.0.0.1" },
+    scrollX: 0,
+    scrollY: 0,
+    innerWidth: 1280,
+    innerHeight: 900,
+    devicePixelRatio: 1,
+    scrollTo: (x: number, y: number) => { win.scrollX = x; win.scrollY = y; },
+    addEventListener: () => {},
+    getComputedStyle: () => ({ paddingLeft: "12", position: "sticky" }),
+    parent: { postMessage: () => {} },
+    HTMLDialogElement: class {},
+    CSS: { escape: (s: string) => s },
+    navigator: {},
+    setTimeout,
+    clearTimeout,
+    Date,
+    Intl,
+    JSON,
+    URL,
+    Error,
+    Promise,
+    WeakMap,
+    Map,
+    Set,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    Math,
+    encodeURIComponent,
+  };
+  win.window = win;
+  win.globalThis = win;
+
+  const scriptMatch = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(pageHtml);
+  assert.ok(scriptMatch, "page contains inline script");
+  vm.runInNewContext(scriptMatch[1], vm.createContext(win));
+  return { content, storage: storeMap, win };
+}
+
+test("stale-while-revalidate client flow: cold start shows skeleton then renders live content and caches snapshot", async () => {
+  const { get, fragment } = await serve({ statusFile: FIX5("issues"), lang: "zh", now: () => NOW5 });
+  const coldPage = (await get("/")).body;
+  const freshHtml = await fragment();
+  let resolveFetch!: (v: { ok: boolean; status: number; headers: { get: (k: string) => string | null }; text: () => Promise<string> }) => void;
+  const fetchPromise = new Promise<{ ok: boolean; status: number; headers: { get: (k: string) => string | null }; text: () => Promise<string> }>((r) => (resolveFetch = r));
+  const storage = new Map<string, string>();
+
+  const { content } = runPageScript(coldPage, { storage, fetchImpl: () => fetchPromise });
+  // Before fetch resolves: structured skeleton is shown (no lone dashed loading box)
+  assert.ok(content.querySelector("[data-skeleton]"), "cold start keeps structured skeleton while fetching");
+  assert.equal(content.querySelector(".empty.loading"), null);
+  assert.equal(content.querySelector("[data-refresh]")?.disabled, true);
+
+  // Resolve background fetch with fresh fragment
+  const checkedAt = new Date(NOW5).toISOString();
+  resolveFetch({
+    ok: true,
+    status: 200,
+    headers: { get: (k) => (k.toLowerCase() === "x-env-status" ? "ok" : k.toLowerCase() === "x-env-checked-at" ? checkedAt : null) },
+    text: async () => freshHtml,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(content.querySelector("[data-skeleton]"), null, "skeleton replaced by live content");
+  assert.ok(content.querySelector(".views"), "tabs and machine cards rendered");
+  assert.equal(content.dataset.snapshotSource, "live");
+  assert.equal(content.dataset.snapshotAt, checkedAt);
+  const savedKey = [...storage.keys()].find((k) => k.startsWith("agent-env.panel.snapshot.v1:"));
+  assert.ok(savedKey, "snapshot saved to localStorage");
+  const saved = JSON.parse(storage.get(savedKey!)!);
+  assert.equal(saved.v, 1);
+  assert.equal(saved.savedAt, checkedAt);
+  assert.ok(saved.html.includes("5 件事要处理"));
+});
+
+test("stale-while-revalidate client flow: localStorage snapshot renders immediately with non-blocking checking hint, then updates in place", async () => {
+  const { get } = await serve({ statusFile: FIX5("issues"), lang: "zh", now: () => NOW5 });
+  const coldPage = (await get("/")).body;
+  const oldHtml = await (await serve({ statusFile: FIX5("issues"), lang: "zh", now: () => NOW5 })).fragment();
+  const newHtml = await (await serve({ statusFile: FIX5("ok"), lang: "zh", now: () => NOW5 + 120_000 })).fragment();
+
+  const snapshotKey = "agent-env.panel.snapshot.v1::zh:plain";
+  const oldAt = new Date(NOW5).toISOString();
+  const storage = new Map<string, string>([[snapshotKey, JSON.stringify({ v: 1, html: oldHtml, savedAt: oldAt })]]);
+
+  let resolveFetch!: (v: { ok: boolean; status: number; headers: { get: (k: string) => string | null }; text: () => Promise<string> }) => void;
+  const fetchPromise = new Promise<{ ok: boolean; status: number; headers: { get: (k: string) => string | null }; text: () => Promise<string> }>((r) => (resolveFetch = r));
+
+  const { content } = runPageScript(coldPage, { storage, fetchImpl: () => fetchPromise });
+  // Immediately upon boot (synchronously before fetch settles): cached snapshot is visible!
+  assert.equal(content.querySelector("[data-skeleton]"), null, "no skeleton when localStorage snapshot exists");
+  assert.equal(content.dataset.snapshotSource, "storage");
+  assert.ok(content.querySelector('article[data-env="mac"]'), "cached machine cards rendered immediately");
+  const statusEl = content.querySelector('[data-refresh-status="checking"]');
+  assert.ok(statusEl, "non-blocking background checking hint next to Refresh");
+  assert.match(statusEl.textContent, /正在后台检查最新状态…/);
+  assert.match(statusEl.textContent, /上次快照/);
+  assert.equal(content.querySelector("[data-refresh]")?.disabled, true);
+
+  // Background refresh settles with updated data -> smooth in-place update
+  const newAt = new Date(NOW5 + 120_000).toISOString();
+  resolveFetch({
+    ok: true,
+    status: 200,
+    headers: { get: (k) => (k.toLowerCase() === "x-env-status" ? "ok" : k.toLowerCase() === "x-env-checked-at" ? newAt : null) },
+    text: async () => newHtml,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(content.dataset.snapshotSource, "live");
+  assert.equal(content.dataset.snapshotAt, newAt);
+  assert.equal(content.querySelector("[data-refresh-status]"), null, "checking hint clears once fresh data arrives");
+  assert.match(content.querySelector(".headline")?.textContent ?? "", /一切正常/);
+  assert.equal(JSON.parse(storage.get(snapshotKey)!).savedAt, newAt, "localStorage updated with newest snapshot");
+});
+
+test("stale-while-revalidate client flow: refresh failure (CLI error fragment or network error) keeps snapshot visible and shows reason", async () => {
+  const { get } = await serve({ statusFile: FIX5("issues"), lang: "zh", now: () => NOW5 });
+  const coldPage = (await get("/")).body;
+  const cachedHtml = await (await serve({ statusFile: FIX5("issues"), lang: "zh", now: () => NOW5 })).fragment();
+  const failHtml = await (await serve({ command: ["/nonexistent/bin/agent-env", "status"], lang: "zh", now: () => NOW5 })).fragment();
+
+  const snapshotKey = "agent-env.panel.snapshot.v1::zh:plain";
+  const savedAt = new Date(NOW5).toISOString();
+
+  // Case 1: /fragment returns HTTP 200 with X-Env-Status: error (e.g. CLI timeout or non-zero exit)
+  const storage1 = new Map<string, string>([[snapshotKey, JSON.stringify({ v: 1, html: cachedHtml, savedAt })]]);
+  const run1 = runPageScript(coldPage, {
+    storage: storage1,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: (k) => (k.toLowerCase() === "x-env-status" ? "error" : null) },
+      text: async () => failHtml,
+    }),
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(run1.content.querySelector('article[data-env="mac"]'), "cached machine cards stay intact on CLI failure");
+  const errBanner1 = run1.content.querySelector("[data-refresh-error]");
+  assert.ok(errBanner1, "refresh error banner shown above snapshot");
+  assert.match(errBanner1.textContent, /本次刷新失败，当前显示上次快照/);
+  assert.match(errBanner1.textContent, /does not exist/);
+  assert.equal(run1.content.querySelector('[data-refresh-status="error"]')?.textContent.includes("刷新失败"), true);
+  assert.equal(run1.content.querySelector("[data-refresh]")?.disabled, false, "Refresh button re-enabled for retry");
+  assert.equal(JSON.parse(storage1.get(snapshotKey)!).savedAt, savedAt, "cached snapshot in localStorage is preserved");
+
+  // Dismiss button hides the failure banner while keeping the snapshot
+  const dismissBtn = errBanner1.querySelector("[data-dismiss-error]");
+  assert.ok(dismissBtn);
+  run1.content.dispatch("click", { target: dismissBtn });
+  assert.equal(run1.content.querySelector("[data-refresh-error]"), null);
+  assert.ok(run1.content.querySelector('article[data-env="mac"]'));
+
+  // Case 2: Network / HTTP 502 error rejects fetch -> keeps snapshot and shows error message
+  const storage2 = new Map<string, string>([[snapshotKey, JSON.stringify({ v: 1, html: cachedHtml, savedAt })]]);
+  const run2 = runPageScript(coldPage, {
+    storage: storage2,
+    fetchImpl: async () => {
+      throw new Error("network offline");
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(run2.content.querySelector('article[data-env="mac"]'), "cached machine cards stay intact on network failure");
+  const errBanner2 = run2.content.querySelector("[data-refresh-error]");
+  assert.ok(errBanner2);
+  assert.match(errBanner2.textContent, /本次刷新失败，当前显示上次快照/);
+  assert.match(errBanner2.textContent, /network offline/);
+  assert.equal(run2.content.querySelector("[data-refresh]")?.disabled, false);
+
+  // Case 3: Server-rendered snapshot (empty localStorage) renders immediately and refreshes in place to live
+  const dir = mkdtempSync(join(tmpdir(), "env-swr-srv-"));
+  const file = join(dir, "status.json");
+  writeFileSync(file, readFileSync(FIX5("issues"), "utf8"));
+  const srv = await serve({ statusFile: file, lang: "zh", now: () => NOW5 });
+  await srv.fragment(); // warm server cache
+  const warmPage = (await srv.get("/")).body;
+  writeFileSync(file, readFileSync(FIX5("ok"), "utf8"));
+  const updatedHtml = await srv.fragment();
+  const updatedAt = new Date(NOW5 + 60_000).toISOString();
+  let resolveWarm!: (v: { ok: boolean; status: number; headers: { get: (k: string) => string | null }; text: () => Promise<string> }) => void;
+  const warmFetch = new Promise<{ ok: boolean; status: number; headers: { get: (k: string) => string | null }; text: () => Promise<string> }>((r) => (resolveWarm = r));
+  const emptyStorage = new Map<string, string>();
+  const run3 = runPageScript(warmPage, { storage: emptyStorage, fetchImpl: () => warmFetch });
+  // Immediately visible from server snapshot even when localStorage is empty
+  assert.equal(run3.content.dataset.snapshotSource, "server");
+  assert.ok(run3.content.querySelector('article[data-env="mac"]'));
+  assert.ok(run3.content.querySelector('[data-refresh-status="checking"]'));
+  resolveWarm({
+    ok: true,
+    status: 200,
+    headers: { get: (k) => (k.toLowerCase() === "x-env-status" ? "ok" : k.toLowerCase() === "x-env-checked-at" ? updatedAt : null) },
+    text: async () => updatedHtml,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(run3.content.dataset.snapshotSource, "live");
+  assert.match(run3.content.querySelector(".headline")?.textContent ?? "", /一切正常/);
+  assert.equal(run3.content.querySelector("[data-refresh-status]"), null);
+});
+
+test("stale-while-revalidate styles obey shared token and motion constraints", async () => {
+  const { CSS } = await import("./page.ts");
+  const start = CSS.indexOf("/* stale-while-revalidate:");
+  assert.ok(start > 0);
+  const block = CSS.slice(start, CSS.indexOf("/* narrow:", start));
+  assert.doesNotMatch(block, /#[0-9a-f]{3,8}\b|rgb\(|rgba\(|hsl\(|hsla\(/i, "no hardcoded colors in new styles");
+  assert.doesNotMatch(block, /transition:\s*all\b/i, "no transition: all");
+  assert.doesNotMatch(block, /\.lt-[\w-]+\s*\{/, "never restyle .lt-*");
 });

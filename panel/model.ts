@@ -1228,3 +1228,44 @@ export function writeRelFilter(storage: Pick<Storage, "setItem"> | null | undefi
     return false;
   }
 }
+
+export interface CachedSnapshot {
+  html: string;
+  savedAt: string;
+}
+
+/** Reads the last successful rendered fragment from localStorage. Returns null on missing, malformed or blocked storage. */
+export function readSnapshot(storage: Pick<Storage, "getItem"> | null | undefined, key: string): CachedSnapshot | null {
+  try {
+    const raw = storage?.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { v?: unknown; html?: unknown; savedAt?: unknown };
+    if (parsed?.v !== 1 || typeof parsed.html !== "string" || !parsed.html.trim()) return null;
+    const savedAt = typeof parsed.savedAt === "string" ? parsed.savedAt : "";
+    return { html: parsed.html, savedAt };
+  } catch {
+    return null;
+  }
+}
+
+/** Saves the last successful rendered fragment to localStorage; rejects oversized payloads and ignores storage errors. */
+export function writeSnapshot(storage: Pick<Storage, "setItem"> | null | undefined, key: string, html: string, savedAt: string): boolean {
+  try {
+    if (!storage || !html.trim() || html.length > 1_500_000) return false;
+    storage.setItem(key, JSON.stringify({ v: 1, html, savedAt }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Formats an ISO snapshot timestamp as "today HH:MM" when on the same local day as nowMs, else date + HH:MM. */
+export function formatSnapshotTime(iso: string, lang: "zh" | "en", nowMs: number, todayWord: string, unknownWord: string): string {
+  const d = new Date(iso);
+  if (!iso || Number.isNaN(d.getTime())) return unknownWord;
+  const locale = lang === "zh" ? "zh-CN" : "en-GB";
+  const day = (x: Date) => new Intl.DateTimeFormat(locale, { year: "numeric", month: "2-digit", day: "2-digit" }).format(x);
+  const hm = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", hour12: false }).format(d);
+  if (day(d) === day(new Date(nowMs))) return `${todayWord} ${hm}`;
+  return new Intl.DateTimeFormat(locale, { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).format(d);
+}

@@ -530,3 +530,32 @@ test("v7 relation pane: a problem cell finds the things to do an AI task can tak
   const g = relationGraph(all, NOW);
   for (const a of g.agents) for (const c of a.kinds.filter((k) => k.problems)) assert.ok(cellTodos(todos, a.env, a.id, c.kind).length, `${a.id} ${c.kind}`);
 });
+
+test("snapshot storage helpers: round-trip, validation, size cap, blocked storage and timestamp formatting", async () => {
+  const { readSnapshot, writeSnapshot, formatSnapshotTime } = await import("./model.ts");
+  const box = new Map<string, string>();
+  const store = { getItem: (k: string) => box.get(k) ?? null, setItem: (k: string, v: string) => void box.set(k, v) };
+  const key = "agent-env.panel.snapshot.v1::zh:plain";
+  assert.equal(readSnapshot(store, key), null);
+  assert.equal(writeSnapshot(store, key, '<div class="views">ok</div>', "2026-11-09T07:30:00Z"), true);
+  assert.deepEqual(readSnapshot(store, key), { html: '<div class="views">ok</div>', savedAt: "2026-11-09T07:30:00Z" });
+  // malformed, wrong version, blank or oversized payloads are rejected safely
+  box.set(key, "not-json");
+  assert.equal(readSnapshot(store, key), null);
+  box.set(key, JSON.stringify({ v: 2, html: "<div>old</div>", savedAt: "" }));
+  assert.equal(readSnapshot(store, key), null);
+  box.set(key, JSON.stringify({ v: 1, html: "   ", savedAt: "" }));
+  assert.equal(readSnapshot(store, key), null);
+  assert.equal(writeSnapshot(store, key, "   ", "2026-11-09T07:30:00Z"), false);
+  assert.equal(writeSnapshot(store, key, "x".repeat(1_500_001), "2026-11-09T07:30:00Z"), false);
+  const blocked = { getItem: () => { throw new Error("SecurityError"); }, setItem: () => { throw new Error("QuotaExceeded"); } };
+  assert.equal(readSnapshot(blocked, key), null);
+  assert.equal(writeSnapshot(blocked, key, "<div>ok</div>", "2026-11-09T07:30:00Z"), false);
+  assert.equal(writeSnapshot(null, key, "<div>ok</div>", "2026-11-09T07:30:00Z"), false);
+  // timestamp formatting: same day vs earlier day vs invalid
+  assert.match(formatSnapshotTime("2026-11-09T07:30:00Z", "zh", NOW, "今天", "时间不明"), /^今天 \d\d:\d\d$/);
+  assert.match(formatSnapshotTime("2026-11-09T07:30:00Z", "en", NOW, "today", "time unknown"), /^today \d\d:\d\d$/);
+  assert.match(formatSnapshotTime("2026-11-07T07:30:00Z", "zh", NOW, "今天", "时间不明"), /^2026\/11\/07 \d\d:\d\d$/);
+  assert.equal(formatSnapshotTime("invalid", "zh", NOW, "今天", "时间不明"), "时间不明");
+  assert.equal(formatSnapshotTime("", "en", NOW, "today", "time unknown"), "time unknown");
+});

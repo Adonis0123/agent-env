@@ -57,6 +57,9 @@ import {
   batchTodos,
   views,
   scrollHold,
+  formatSnapshotTime,
+  readSnapshot,
+  writeSnapshot,
   writeRelFilter,
   writeTab,
 } from "./model.ts";
@@ -437,7 +440,35 @@ export const CSS = `
   .fix-line code { padding: 0 4px; border-radius: 4px; background: var(--kit-surface-muted, #f4f4f4); overflow-wrap: break-word; }
   .loading { display: flex; align-items: center; gap: 12px; }
   .spinner { width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--kit-border, #ddd); border-top-color: var(--kit-accent, #43721d); animation: spin 0.8s linear infinite; }
+  .spinner-sm { width: 12px; height: 12px; border-width: 1.5px; }
   @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* stale-while-revalidate: non-blocking refresh hint next to Refresh, failure banner over snapshot, cold-start skeleton */
+  .refresh-status { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; color: var(--kit-muted); }
+  .refresh-status.is-error { color: var(--kit-fail); }
+  .refresh-sep { color: var(--kit-faint); }
+  .refresh-at { color: var(--kit-faint); font-variant-numeric: tabular-nums; }
+  .refresh-fail { margin-top: 12px; padding: 14px 18px; }
+  .refresh-fail-h { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+  .refresh-fail-h strong { color: var(--kit-fail); }
+  .skeleton { margin-top: 16px; }
+  .sk-tabs { display: flex; align-items: center; gap: 16px; height: 44px; padding: 0 12px; border-bottom: 1px solid var(--kit-border); }
+  .sk-note { display: flex; align-items: center; gap: 8px; margin-top: 16px; font-size: 13px; color: var(--kit-muted); }
+  .sk-cards { display: grid; gap: 20px; margin-top: 16px; }
+  .sk-card { padding: 16px; border: 1px solid var(--kit-border); border-radius: var(--lt-radius-panel, 12px); background: var(--kit-surface); }
+  .sk-card-h { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding-bottom: 12px; border-bottom: 1px solid var(--kit-border); }
+  .sk-row { display: grid; grid-template-columns: 16px minmax(0, 1fr) 72px; align-items: center; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--kit-border); }
+  .sk-row:last-child { padding-bottom: 0; border-bottom: 0; }
+  .sk-lines { display: grid; gap: 6px; min-width: 0; }
+  .sk-bar, .sk-dot { display: block; border-radius: 4px; background: var(--kit-surface-muted); animation: sk-pulse 1.4s ease-in-out infinite; }
+  .sk-dot { width: 16px; height: 16px; border-radius: 50%; }
+  .sk-tab { height: 14px; }
+  .sk-h { height: 16px; }
+  .sk-meta { width: 140px; height: 12px; }
+  .sk-title { height: 14px; }
+  .sk-sub { height: 12px; }
+  .sk-act { width: 72px; height: 26px; border-radius: 6px; }
+  @keyframes sk-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
 
   /* narrow: the buttons drop under the title; the overview's rows become blocks with labelled cells */
   @media (max-width: 760px) {
@@ -667,11 +698,29 @@ function freshHtml(ctx: Ctx, all: AllStatus, todos: Todo[] = []): string {
   return items ? `<p class="fresh"><span class="fresh-label">${esc(ctx.t("Last report:"))}</span>${items}</p>` : "";
 }
 
+export interface RefreshStatus {
+  state: "checking" | "error";
+  snapshotAt?: string;
+}
+
+/** Lightweight non-blocking refresh status shown next to the Refresh button while checking or when a refresh fails over a snapshot. */
+export function refreshStatusHtml(ctx: Ctx, status: RefreshStatus): string {
+  const { t } = ctx;
+  const when = status.snapshotAt ? formatSnapshotTime(status.snapshotAt, ctx.lang, ctx.now, t("today"), t("time unknown")) : "";
+  const at = when ? `<span class="refresh-sep" aria-hidden="true">·</span><span class="refresh-at">${esc(t("Last snapshot {time}", { time: when }))}</span>` : "";
+  if (status.state === "error") {
+    return `<span class="refresh-status is-error" role="status" aria-live="polite" data-refresh-status="error"><span>${esc(t("Refresh failed"))}</span>${at}</span>`;
+  }
+  return `<span class="refresh-status is-checking" role="status" aria-live="polite" data-refresh-status="checking"><span class="spinner spinner-sm" aria-hidden="true"></span><span>${esc(t("Checking latest status in background…"))}</span>${at}</span>`;
+}
+
 /** The header: the page title (for screen readers under the portal's bar), the headline, refresh, and the batch
  *  button on the far right. While loading or on an error only the title and refresh show. */
-export function topHtml(ctx: Ctx, head?: { line: string; action: string }): string {
+export function topHtml(ctx: Ctx, head?: { line: string; action: string }, refreshStatus?: RefreshStatus): string {
   const { t } = ctx;
-  return `<header class="top${ctx.headerBar ? " bar" : ""}"><h1>${esc(t("Environments"))}</h1>${head?.line ?? ""}<div class="top-acts"><button type="button" class="lt-btn lt-btn-sm lt-btn-ghost" data-refresh>${esc(t("Refresh"))}</button>${head?.action ?? ""}</div></header>`;
+  const status = refreshStatus ? refreshStatusHtml(ctx, refreshStatus) : "";
+  const disabled = refreshStatus?.state === "checking" ? " disabled" : "";
+  return `<header class="top${ctx.headerBar ? " bar" : ""}"><h1>${esc(t("Environments"))}</h1>${head?.line ?? ""}<div class="top-acts">${status}<button type="button" class="lt-btn lt-btn-sm lt-btn-ghost" data-refresh${disabled}>${esc(t("Refresh"))}</button>${head?.action ?? ""}</div></header>`;
 }
 
 /** "5 things to handle" with "let AI fix all (n)" beside it, or "Everything is fine". */
@@ -1175,7 +1224,7 @@ const tabName = (text: string) => text.replace(/ /g, "&nbsp;");
 const TAB_TITLE: Record<string, string> = { inbox: "To do", machines: "Machines", matrix: "Overview", relation: "Map", plugins: "Plugins" };
 
 /** Header with the headline, the three tabs, the footer and the glossary drawer, for a status with something in it. */
-export function tabsHtml(ctx: Ctx, all: AllStatus, preview?: string): string {
+export function tabsHtml(ctx: Ctx, all: AllStatus, preview?: string, refreshStatus?: RefreshStatus): string {
   const { t } = ctx;
   const { todos, cards, groups, counts, glossary } = views(all);
   const agents = new Map<string, AgentRow>();
@@ -1196,7 +1245,7 @@ export function tabsHtml(ctx: Ctx, all: AllStatus, preview?: string): string {
     ? `<script type="application/json" id="batch-facts">${JSON.stringify(batch.facts).replace(/</g, "\\u003c")}</script><textarea id="batch-notes" hidden readonly>${esc(batch.facts.map((f) => f.value).join("\n"))}</textarea>`
     : "";
   const counted = `data-count-inbox="${counts.inbox}" data-count-machines="${counts.machines}" data-count-matrix="${counts.matrix}"`;
-  return `${topHtml(ctx, headline(ctx, todos))}<div class="views" ${counted}><nav class="lt-tabs" role="tablist" aria-label="${esc(t("Views"))}">${tabs}<span class="view-ink" aria-hidden="true"></span></nav>${body}</div>${footHtml(ctx, all, preview, true, todos)}${glossaryHtml(ctx, v)}${factAreas}${batchAreas}`;
+  return `${topHtml(ctx, headline(ctx, todos), refreshStatus)}<div class="views" ${counted}><nav class="lt-tabs" role="tablist" aria-label="${esc(t("Views"))}">${tabs}<span class="view-ink" aria-hidden="true"></span></nav>${body}</div>${footHtml(ctx, all, preview, true, todos)}${glossaryHtml(ctx, v)}${factAreas}${batchAreas}`;
 }
 
 // ---- whole-page states ----
@@ -1227,23 +1276,37 @@ export function emptyHtml(ctx: Ctx): string {
   return `<div class="empty" role="status"><p><strong>${esc(ctx.t("No environments yet"))}</strong></p><p>${esc(ctx.t("No machine has been checked yet, so there is nothing to show. Copy the sentence below to your AI; it runs the first check on this machine. Then press Refresh."))}</p><div class="fix-line">${aiCopyButton(ctx, ctx.t(STATUS_ASK), [STATUS_COMMAND], { quiet: false })}${codeHtml(STATUS_COMMAND)}</div></div>`;
 }
 
-/** The body of the page for one load: header line, status sentence, three tabs; or the empty or error state. */
-export function contentHtml(ctx: Ctx, r: LoadResult, preview?: string): string {
-  if (!r.ok) return topHtml(ctx) + failureHtml(ctx, r);
-  const all = r.status;
-  if (!all.environments.length && !all.errors.length && !(all.issues ?? []).length) return topHtml(ctx) + emptyHtml(ctx) + footHtml(ctx, all, preview, false);
-  return tabsHtml(ctx, all, preview);
+/** Structured skeleton placeholder for the cold start when neither server nor localStorage has a snapshot yet. */
+export function skeletonHtml(ctx: Ctx): string {
+  const { t } = ctx;
+  const tab = (w: number) => `<span class="sk-bar sk-tab" style="width:${w}px"></span>`;
+  const row = (w1: number, w2: number) =>
+    `<div class="sk-row"><span class="sk-dot"></span><div class="sk-lines"><span class="sk-bar sk-title" style="width:${w1}%"></span><span class="sk-bar sk-sub" style="width:${w2}%"></span></div><span class="sk-bar sk-act"></span></div>`;
+  const card = (headW: number, rows: Array<[number, number]>) =>
+    `<section class="sk-card"><div class="sk-card-h"><span class="sk-bar sk-h" style="width:${headW}px"></span><span class="sk-bar sk-meta"></span></div>${rows.map(([a, b]) => row(a, b)).join("")}</section>`;
+  return `<div class="skeleton" role="status" aria-live="polite" data-skeleton><div class="sk-tabs" aria-hidden="true">${tab(56)}${tab(64)}${tab(52)}${tab(60)}${tab(52)}</div><p class="sk-note"><span class="spinner spinner-sm" aria-hidden="true"></span><span>${esc(t("Checking every machine…"))}</span></p><div class="sk-cards" aria-hidden="true">${card(112, [[54, 72], [44, 62]])}${card(136, [[60, 68], [48, 56]])}${card(96, [[50, 64]])}</div></div>`;
 }
 
-/** Page script: loads the content, then wires tabs, toggles, copy buttons, refresh and the AI Task bridge. Runs in the browser. */
-function pageScript(cfg: { base: string; top: string; strings: Record<string, string> }) {
+/** The body of the page for one load: header line, status sentence, three tabs; or the empty or error state. */
+export function contentHtml(ctx: Ctx, r: LoadResult, preview?: string, refreshStatus?: RefreshStatus): string {
+  if (!r.ok) return topHtml(ctx, undefined, refreshStatus) + failureHtml(ctx, r);
+  const all = r.status;
+  if (!all.environments.length && !all.errors.length && !(all.issues ?? []).length) return topHtml(ctx, undefined, refreshStatus) + emptyHtml(ctx) + footHtml(ctx, all, preview, false);
+  return tabsHtml(ctx, all, preview, refreshStatus);
+}
+
+/** Page script: renders any cached snapshot immediately, refreshes in background, and wires tabs, toggles, copy buttons, refresh and the AI Task bridge. Runs in the browser. */
+function pageScript(cfg: { base: string; lang: "zh" | "en"; snapshotKey: string; top: string; skeleton: string; strings: Record<string, string> }) {
   const S = cfg.strings;
   const content = document.getElementById("content")!;
-  // the same two functions as model.ts readTab / writeTab, embedded below by layout()
+  // the same pure helpers as model.ts / files.ts, embedded below by layout()
   const readTabFn = (window as unknown as { __readTab: (s: unknown) => string }).__readTab;
   const writeTabFn = (window as unknown as { __writeTab: (s: unknown, t: string) => boolean }).__writeTab;
   const readRelFn = (window as unknown as { __readRel: (s: unknown) => string }).__readRel;
   const writeRelFn = (window as unknown as { __writeRel: (s: unknown, v: string) => boolean }).__writeRel;
+  const readSnapshotFn = (window as unknown as { __readSnapshot: (s: unknown, k: string) => { html: string; savedAt: string } | null }).__readSnapshot;
+  const writeSnapshotFn = (window as unknown as { __writeSnapshot: (s: unknown, k: string, html: string, savedAt: string) => boolean }).__writeSnapshot;
+  const formatSnapshotTimeFn = (window as unknown as { __formatSnapshotTime: (iso: string, lang: "zh" | "en", nowMs: number, todayWord: string, unknownWord: string) => string }).__formatSnapshotTime;
   // model.ts scrollHold, embedded the same way
   const scrollHoldFn = (window as unknown as { __scrollHold: (y: number, windowHeight: number, pageHeight: number) => number }).__scrollHold;
   // files.ts openTargets, embedded the same way
@@ -1581,12 +1644,13 @@ function pageScript(cfg: { base: string; top: string; strings: Record<string, st
     const target = e.target as HTMLElement;
     // a click on the drawer's backdrop closes it
     if (target instanceof HTMLDialogElement) return target.close();
-    const el = target.closest<HTMLElement>("[data-tab],[data-copy],[data-view],[data-copy-from],[data-ask],[data-ask-all],[data-toggle],[data-refresh],[data-filter],[data-gloss],[data-close],[data-rel-filter],[data-goto],[data-focus]");
+    const el = target.closest<HTMLElement>("[data-tab],[data-copy],[data-view],[data-copy-from],[data-ask],[data-ask-all],[data-toggle],[data-refresh],[data-dismiss-error],[data-filter],[data-gloss],[data-close],[data-rel-filter],[data-goto],[data-focus]");
     if (!el && target.closest(".rel-graph") && relPinned) return relPin(null);
     if (!el) return;
     hideTip();
     if (el.dataset.gloss !== undefined) return (document.getElementById("gloss") as HTMLDialogElement | null)?.showModal();
     if (el.dataset.close !== undefined) return el.closest("dialog")?.close();
+    if (el.dataset.dismissError !== undefined) return el.closest("[data-refresh-error]")?.remove();
     if (el.dataset.tab) {
       showTab(el.dataset.tab);
       writeTabFn(store, el.dataset.tab);
@@ -1635,66 +1699,202 @@ function pageScript(cfg: { base: string; top: string; strings: Record<string, st
     }
   });
 
-  function errorBox(err: unknown): HTMLElement {
-    const box = document.createElement("div");
-    box.className = "empty error";
-    box.setAttribute("role", "alert");
-    box.dataset.loadError = "";
-    const p = document.createElement("p");
+  function makeFailHeader(): HTMLElement {
+    const row = document.createElement("div");
+    row.className = "refresh-fail-h";
     const strong = document.createElement("strong");
-    strong.textContent = S.loadFailed;
-    p.append(strong);
+    strong.textContent = S.refreshFailedSnapshot;
+    const dismiss = document.createElement("button");
+    dismiss.type = "button";
+    dismiss.className = "lt-btn lt-btn-sm lt-btn-ghost";
+    dismiss.dataset.dismissError = "";
+    dismiss.textContent = S.dismiss;
+    row.append(strong, dismiss);
+    return row;
+  }
+
+  function errorBox(err: unknown, overSnapshot: boolean): HTMLElement {
+    const box = document.createElement("div");
+    box.className = overSnapshot ? "empty error refresh-fail" : "empty error";
+    box.setAttribute("role", "alert");
+    if (overSnapshot) box.dataset.refreshError = "";
+    else box.dataset.loadError = "";
+    if (overSnapshot) {
+      box.append(makeFailHeader());
+    } else {
+      const p = document.createElement("p");
+      const strong = document.createElement("strong");
+      strong.textContent = S.loadFailed;
+      p.append(strong);
+      box.append(p);
+    }
     const pre = document.createElement("pre");
     pre.textContent = String((err as Error)?.message ?? err);
-    box.append(p, pre);
+    box.append(pre);
     return box;
   }
 
-  // first load: a loading box; a refresh keeps the page on screen and only the refresh button says it is busy
-  async function load() {
-    const refresh = !!content.querySelector(".views, .empty:not(.loading)");
+  function failureBannerFromHtml(html: string): HTMLElement | null {
+    const tpl = document.createElement("template");
+    tpl.innerHTML = html;
+    const fail = tpl.content.querySelector<HTMLElement>(".empty.error");
+    if (!fail) return null;
+    fail.classList.add("refresh-fail");
+    fail.dataset.refreshError = "";
+    const first = fail.firstElementChild;
+    if (first && first.tagName === "P" && first.querySelector("strong")) first.replaceWith(makeFailHeader());
+    else fail.prepend(makeFailHeader());
+    return fail;
+  }
+
+  function mountRefreshError(box: HTMLElement) {
+    content.querySelectorAll("[data-refresh-error], [data-load-error]").forEach((n) => n.remove());
+    const head = content.querySelector("header.top");
+    if (head) head.after(box);
+    else content.prepend(box);
+  }
+
+  function setRefreshStatus(state: "checking" | "error" | null, snapshotAt: string) {
+    const acts = content.querySelector(".top-acts");
     const btn = content.querySelector<HTMLButtonElement>("[data-refresh]");
-    if (refresh && btn?.disabled) return;
-    const open = [...content.querySelectorAll<HTMLElement>(".todo-more:not([hidden])")].map((x) => x.id);
+    content.querySelectorAll("[data-refresh-status]").forEach((n) => n.remove());
+    if (btn) btn.disabled = state === "checking";
+    if (!state || !acts) return;
+    const el = document.createElement("span");
+    el.className = `refresh-status is-${state}`;
+    el.setAttribute("role", "status");
+    el.setAttribute("aria-live", "polite");
+    el.dataset.refreshStatus = state;
+    if (state === "checking") {
+      const sp = document.createElement("span");
+      sp.className = "spinner spinner-sm";
+      sp.setAttribute("aria-hidden", "true");
+      const txt = document.createElement("span");
+      txt.textContent = S.checkingBg;
+      el.append(sp, txt);
+    } else {
+      const txt = document.createElement("span");
+      txt.textContent = S.refreshFailed;
+      el.append(txt);
+    }
+    const when = snapshotAt ? formatSnapshotTimeFn(snapshotAt, cfg.lang, Date.now(), S.today, S.timeUnknown) : "";
+    if (when) {
+      const sep = document.createElement("span");
+      sep.className = "refresh-sep";
+      sep.setAttribute("aria-hidden", "true");
+      sep.textContent = "·";
+      const at = document.createElement("span");
+      at.className = "refresh-at";
+      at.textContent = S.lastSnapshot.replace("{time}", when);
+      el.append(sep, at);
+    }
+    if (btn && btn.parentElement === acts) acts.insertBefore(el, btn);
+    else acts.prepend(el);
+  }
+
+  function hasRenderedSnapshot(): boolean {
+    return !!content.querySelector(".views, .empty:not(.error):not(.loading)");
+  }
+
+  function hydrateView(opts: { open?: string[]; matrixOnly?: boolean; scroll?: { x: number; y: number } }) {
+    showTab(readTabFn(store));
+    relLit = null;
+    relFilter(readRelFn(store));
+    if (opts.matrixOnly) {
+      const table = content.querySelector(".matrix");
+      const btn = content.querySelector<HTMLElement>('[data-filter="problems"]');
+      if (table && btn) {
+        content.querySelectorAll<HTMLElement>("[data-filter]").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+        table.classList.add("only-problems");
+      }
+    }
+    for (const id of opts.open ?? []) toggle(id, true);
+    fillOpen();
+    if (opts.scroll) window.scrollTo(opts.scroll.x, opts.scroll.y);
+  }
+
+  let loading = false;
+  let lastSnapshotAt = content.dataset.snapshotAt ?? "";
+
+  // stale-while-revalidate: keep any cached snapshot visible while refreshing in background; cold start shows a structured skeleton
+  async function load() {
+    if (loading) return;
+    loading = true;
+    const hasSnap = hasRenderedSnapshot();
+    const open = [...content.querySelectorAll<HTMLElement>(".todo-more:not([hidden]), .ok-list:not([hidden])")].map((x) => x.id).filter(Boolean);
+    const matrixOnly = !!content.querySelector(".matrix.only-problems");
     const scroll = { x: window.scrollX, y: window.scrollY };
     content.setAttribute("aria-busy", "true");
-    if (refresh && btn) {
-      btn.disabled = true;
-      btn.textContent = S.refreshing;
-    } else content.innerHTML = `${cfg.top}<div class="empty loading" role="status"><span class="spinner" aria-hidden="true"></span><span><strong>${S.loading}</strong> ${S.running}</span></div>`;
+    if (hasSnap) {
+      setRefreshStatus("checking", lastSnapshotAt);
+    } else {
+      if (!content.querySelector("[data-skeleton]")) content.innerHTML = cfg.top + cfg.skeleton;
+      const btn = content.querySelector<HTMLButtonElement>("[data-refresh]");
+      if (btn) btn.disabled = true;
+    }
     try {
       const res = await fetch(`${cfg.base}/fragment`, { headers: { "x-env-fragment": "1" }, cache: "no-store" });
       const html = await res.text();
       if (!res.ok) throw new Error(`${res.status} ${html.slice(0, 200)}`);
-      content.innerHTML = html;
-      showTab(readTabFn(store));
-      relLit = null;
-      relFilter(readRelFn(store));
-      for (const id of open) toggle(id, true);
-      fillOpen();
-      if (refresh) window.scrollTo(scroll.x, scroll.y);
-    } catch (err) {
-      if (refresh) {
-        content.querySelector("[data-load-error]")?.remove();
-        const head = content.querySelector("header.top");
-        if (head) head.after(errorBox(err));
-        else content.prepend(errorBox(err));
-        if (btn) {
-          btn.disabled = false;
-          btn.textContent = S.refresh;
+      const statusHeader = res.headers?.get?.("x-env-status") ?? "";
+      const isFailure = statusHeader === "error" || (statusHeader === "" && html.includes('data-failure="'));
+      if (isFailure) {
+        if (hasSnap) {
+          mountRefreshError(failureBannerFromHtml(html) ?? errorBox(new Error(S.loadFailed), true));
+          setRefreshStatus("error", lastSnapshotAt);
+          return;
         }
+        content.innerHTML = html;
+        content.dataset.snapshotSource = "error";
+        return;
+      }
+      const checkedAt = res.headers?.get?.("x-env-checked-at") || new Date().toISOString();
+      lastSnapshotAt = checkedAt;
+      writeSnapshotFn(store, cfg.snapshotKey, html, checkedAt);
+      content.innerHTML = html;
+      content.dataset.snapshotSource = "live";
+      content.dataset.snapshotAt = checkedAt;
+      hydrateView({ open, matrixOnly, scroll: hasSnap ? scroll : undefined });
+    } catch (err) {
+      if (hasSnap) {
+        mountRefreshError(errorBox(err, true));
+        setRefreshStatus("error", lastSnapshotAt);
       } else {
         content.innerHTML = cfg.top;
-        content.append(errorBox(err));
+        content.append(errorBox(err, false));
       }
     } finally {
+      loading = false;
       content.removeAttribute("aria-busy");
     }
   }
-  load();
+
+  function boot() {
+    if (content.dataset.snapshotSource === "server" && hasRenderedSnapshot()) {
+      hydrateView({});
+      void load();
+      return;
+    }
+    const cached = readSnapshotFn(store, cfg.snapshotKey);
+    if (cached) {
+      content.innerHTML = cached.html;
+      if (hasRenderedSnapshot()) {
+        lastSnapshotAt = cached.savedAt;
+        content.dataset.snapshotSource = "storage";
+        content.dataset.snapshotAt = lastSnapshotAt;
+        hydrateView({});
+        setRefreshStatus("checking", lastSnapshotAt);
+        void load();
+        return;
+      }
+      content.innerHTML = cfg.top + cfg.skeleton;
+    }
+    void load();
+  }
+  boot();
 }
 
-export function layout(o: { ctx: Ctx; nonce: string; scheme: string; headerBar: boolean }): string {
+export function layout(o: { ctx: Ctx; nonce: string; scheme: string; headerBar: boolean; initialHtml?: string; snapshotAt?: string }): string {
   const ctx = { ...o.ctx, headerBar: o.headerBar };
   const { t, lang, base } = ctx;
   const strings = {
@@ -1702,6 +1902,13 @@ export function layout(o: { ctx: Ctx; nonce: string; scheme: string; headerBar: 
     refresh: t("Refresh"),
     refreshing: t("Refreshing…"),
     running: t("Checking every machine…"),
+    checkingBg: t("Checking latest status in background…"),
+    lastSnapshot: t("Last snapshot {time}"),
+    refreshFailed: t("Refresh failed"),
+    refreshFailedSnapshot: t("Refresh failed; showing last snapshot"),
+    dismiss: t("Dismiss"),
+    today: t("today"),
+    timeUnknown: t("time unknown"),
     loadFailed: t("Could not load the status"),
     copied: t("Copied"),
     copyFailed: t("Copy failed: select the text and copy it yourself"),
@@ -1720,8 +1927,14 @@ export function layout(o: { ctx: Ctx; nonce: string; scheme: string; headerBar: 
     folderCut: t("This folder has {total} entries: only the first {n} are shown"),
     folderMore: t("This folder has more than 2000 entries: only {n} of them are shown"),
   };
-  const cfg = { base, top: topHtml(ctx), strings };
-  const helpers = `window.__readTab=${readTab.toString()};window.__writeTab=${writeTab.toString()};window.__readRel=${readRelFilter.toString()};window.__writeRel=${writeRelFilter.toString()};window.__scrollHold=${scrollHold.toString()};window.__openTargets=${openTargets.toString()};window.__requestGuard=${requestGuard.toString()};`;
+  const skeleton = skeletonHtml(ctx);
+  const snapshotKey = `agent-env.panel.snapshot.v1:${base}:${lang}:${o.headerBar ? "bar" : "plain"}`;
+  const cfg = { base, lang, snapshotKey, top: topHtml(ctx), skeleton, strings };
+  const helpers = `window.__readTab=${readTab.toString()};window.__writeTab=${writeTab.toString()};window.__readRel=${readRelFilter.toString()};window.__writeRel=${writeRelFilter.toString()};window.__readSnapshot=${readSnapshot.toString()};window.__writeSnapshot=${writeSnapshot.toString()};window.__formatSnapshotTime=${formatSnapshotTime.toString()};window.__scrollHold=${scrollHold.toString()};window.__openTargets=${openTargets.toString()};window.__requestGuard=${requestGuard.toString()};`;
+  const noscript = `<noscript><a href="${esc(base)}/fragment">${esc(t("Show the status without scripts"))}</a></noscript>`;
+  const initial = o.initialHtml
+    ? `<div id="content" data-snapshot-source="server" data-snapshot-at="${esc(o.snapshotAt ?? "")}">${o.initialHtml}${noscript}</div>`
+    : `<div id="content" data-snapshot-source="cold">${topHtml(ctx)}${skeleton}${noscript}</div>`;
   return `<!DOCTYPE html>
 <html lang="${lang === "zh" ? "zh-CN" : "en"}" data-lt-theme="${esc(o.scheme)}">
 <head>
@@ -1732,7 +1945,7 @@ export function layout(o: { ctx: Ctx; nonce: string; scheme: string; headerBar: 
 <style>${CSS}</style>
 </head>
 <body>
-<main class="wrap"><div id="content">${topHtml(ctx)}<noscript><a href="${esc(base)}/fragment">${esc(t("Show the status without scripts"))}</a></noscript></div></main>
+<main class="wrap">${initial}</main>
 <script nonce="${esc(o.nonce)}">${helpers}(${pageScript.toString()})(${JSON.stringify(cfg).replace(/</g, "\\u003c")});</script>
 </body>
 </html>`;

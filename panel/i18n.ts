@@ -207,6 +207,11 @@ export const ZH: Record<string, string> = {
   Glossary: "术语说明",
   Close: "关闭",
   "Refreshing…": "刷新中…",
+  "Checking latest status in background…": "正在后台检查最新状态…",
+  "Last snapshot {time}": "上次快照 {time}",
+  "Refresh failed; showing last snapshot": "本次刷新失败，当前显示上次快照",
+  "Refresh failed": "刷新失败",
+  Dismiss: "关闭提示",
   "Last report:": "上次上报：",
   // v7: the relation graph
   Map: "关系图",
